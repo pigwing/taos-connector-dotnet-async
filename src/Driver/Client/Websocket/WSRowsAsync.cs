@@ -998,6 +998,14 @@ namespace TDengine.Driver.Client.Websocket
                 ThrowIfFreed();
                 if (_fetchOperation == null)
                 {
+                    // A canceled waiter can rejoin a live fetch. A failed fetch may
+                    // already have advanced the server cursor, so it cannot be retried.
+                    if (IsFetchOutcomeUnknown())
+                    {
+                        throw new InvalidOperationException(
+                            "The previous fetch may have advanced the cursor. Dispose these rows and repeat the query.");
+                    }
+
                     var fetchCts = new CancellationTokenSource();
                     try
                     {
@@ -1298,7 +1306,7 @@ namespace TDengine.Driver.Client.Websocket
                 throw new InvalidDataException("Invalid fetch raw block result length");
 
             _block = fetchRawBlockResult;
-            _blockReader.SetBlock(_block, checked((int)rawBlockLengthOffset + sizeof(uint)));
+            _blockReader.SetBlock(_block, checked((int)rawBlockLengthOffset + sizeof(uint)), (int)rawBlockLength);
             _blockSize = _blockReader.GetRows();
             if (_blockSize <= 0)
             {

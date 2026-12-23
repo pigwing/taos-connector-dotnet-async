@@ -247,10 +247,88 @@ namespace Driver.Test.Client.Query
             return new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
+        [Fact]
+        public void TypedColumnsMatchTheRowWriterAndSnapshotAllSegments()
+        {
+            var timestamp = DateTimeOffset.FromUnixTimeMilliseconds(1735113333999);
+            var examples = new (TDengineDataType Type, Array Values, Array Nullable)[]
+            {
+                (TDengineDataType.TSDB_DATA_TYPE_BOOL, new[] { true, false }, new bool?[] { null, true }),
+                (TDengineDataType.TSDB_DATA_TYPE_TINYINT, new sbyte[] { -1, 2 }, new sbyte?[] { null, -128 }),
+                (TDengineDataType.TSDB_DATA_TYPE_UTINYINT, new byte[] { 255, 0 }, new byte?[] { null, 255 }),
+                (TDengineDataType.TSDB_DATA_TYPE_SMALLINT, new short[] { -321, 2 }, new short?[] { null, -4 }),
+                (TDengineDataType.TSDB_DATA_TYPE_USMALLINT, new ushort[] { 0, 65535 }, new ushort?[] { null, 42 }),
+                (TDengineDataType.TSDB_DATA_TYPE_INT, new[] { int.MinValue, 12 }, new int?[] { null, -42 }),
+                (TDengineDataType.TSDB_DATA_TYPE_UINT, new uint[] { 1, uint.MaxValue }, new uint?[] { null, 12 }),
+                (TDengineDataType.TSDB_DATA_TYPE_BIGINT, new long[] { long.MinValue, 1 }, new long?[] { null, -1 }),
+                (TDengineDataType.TSDB_DATA_TYPE_UBIGINT, new ulong[] { 7, ulong.MaxValue }, new ulong?[] { 0, null }),
+                (TDengineDataType.TSDB_DATA_TYPE_FLOAT, new[] { 1.5f, -2f }, new float?[] { 0.5f, null }),
+                (TDengineDataType.TSDB_DATA_TYPE_DOUBLE, new[] { 1.25, -2.5 }, new double?[] { null, double.Epsilon }),
+                (TDengineDataType.TSDB_DATA_TYPE_TIMESTAMP, new[] { timestamp, timestamp.AddDays(1) },
+                    new DateTimeOffset?[] { timestamp, null }),
+                (TDengineDataType.TSDB_DATA_TYPE_TIMESTAMP, new[] { timestamp.UtcDateTime, timestamp.UtcDateTime.AddDays(1) },
+                    new DateTime?[] { null, timestamp.UtcDateTime }),
+                (TDengineDataType.TSDB_DATA_TYPE_TIMESTAMP, new long[] { 123, 456 }, new long?[] { 789, null })
+            };
+
+            using var general = new StmtPayloadProbe();
+            using var typed = new StmtPayloadProbe(true);
+            foreach (var example in examples)
+            {
+                general.InitializeColumn(example.Type);
+                typed.InitializeColumn(example.Type);
+                foreach (var input in new[] { example.Values, example.Nullable })
+                {
+                    general.BindColumn(general.GetColFields(), input);
+                    typed.BindColumn(typed.GetColFields(), input);
+                    Array.Clear(input, 0, input.Length);
+                    general.AddBatch();
+                    typed.AddBatch();
+                }
+
+                Assert.Equal(general.CapturePooledPayload(), typed.CapturePooledPayload());
+            }
+        }
+
+        [Fact]
+        public void MixingRowAndColumnBindsPreservesTheOrderAcrossBatches()
+        {
+            using var general = new StmtPayloadProbe();
+            using var typed = new StmtPayloadProbe(true);
+            foreach (var stmt in new[] { general, typed })
+            {
+                stmt.InitializeColumn(TDengineDataType.TSDB_DATA_TYPE_INT);
+                stmt.BindColumn(stmt.GetColFields(), new[] { 1, 2 });
+                stmt.AddBatch();
+                stmt.BindColumn(stmt.GetColFields(), new[] { 3 });
+                stmt.BindRow(new object[] { 4 });
+                stmt.BindColumn(stmt.GetColFields(), new int?[] { 5, null });
+                stmt.AddBatch();
+                stmt.BindColumn(stmt.GetColFields(), new[] { 6, 7 });
+                stmt.AddBatch();
+            }
+            Assert.Equal(general.CapturePooledPayload(), typed.CapturePooledPayload());
+        }
+
         private sealed class StmtPayloadProbe : AbstractStmt
         {
-            internal StmtPayloadProbe() : base(30)
+            internal override bool UseTypedColumnSnapshots { get; }
+
+            internal StmtPayloadProbe(bool typed = false) : base(30)
             {
+                UseTypedColumnSnapshots = typed;
+            }
+
+            internal void InitializeColumn(TDengineDataType type)
+            {
+                ApplyPrepareResult("insert into t values(?)", true, 1, new[]
+                {
+                    new TaosFieldAll
+                    {
+                        name = "value", type = (sbyte)type, bytes = TDengineConstant.TypeLengthMap[type],
+                        field_type = (byte)TaosFieldType.TAOS_FIELD_COL
+                    }
+                });
             }
 
             internal void InitializeTableInsert()

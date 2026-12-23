@@ -545,6 +545,7 @@ namespace Driver.Test.Client.Query
         {
             var factoryStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var allowFactoryToReturn = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var clientDisposed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             FakeClientAsync createdClient = null!;
             using (var pool = CreateFakePool(new WSClientAsyncPoolOptions
                    {
@@ -554,7 +555,7 @@ namespace Driver.Test.Client.Query
                    {
                        factoryStarted.SetResult(true);
                        await allowFactoryToReturn.Task.ConfigureAwait(false);
-                       createdClient = new FakeClientAsync(1);
+                       createdClient = new FakeClientAsync(1, onDisposed: () => clientDisposed.TrySetResult(true));
                        return createdClient;
                    }))
             {
@@ -565,6 +566,8 @@ namespace Driver.Test.Client.Query
                 allowFactoryToReturn.SetResult(true);
 
                 await Assert.ThrowsAsync<ObjectDisposedException>(async () => await acquireTask);
+                // The canceled acquire finishes independently of the late factory result.
+                await clientDisposed.Task.WaitAsync(TimeSpan.FromSeconds(2));
                 Assert.NotNull(createdClient);
                 Assert.False(createdClient.ConnectionAvailable());
 
@@ -787,12 +790,14 @@ namespace Driver.Test.Client.Query
             private readonly ConcurrentQueue<FakeRowsAsync> _rows = new ConcurrentQueue<FakeRowsAsync>();
             private readonly Func<FakeRowsAsync> _rowsFactory;
             private readonly Func<FakeStmtAsync> _stmtFactory;
+            private readonly Action? _onDisposed;
             private int _disposed;
 
             public FakeClientAsync(int id, Func<FakeRowsAsync>? rowsFactory = null,
-                Func<FakeStmtAsync>? stmtFactory = null)
+                Func<FakeStmtAsync>? stmtFactory = null, Action? onDisposed = null)
             {
                 Id = id;
+                _onDisposed = onDisposed;
                 _rowsFactory = rowsFactory ?? (() => new FakeRowsAsync());
                 _stmtFactory = stmtFactory ?? (() => new FakeStmtAsync());
             }
@@ -891,6 +896,7 @@ namespace Driver.Test.Client.Query
             public void Dispose()
             {
                 Interlocked.Exchange(ref _disposed, 1);
+                _onDisposed?.Invoke();
             }
 
             public ValueTask DisposeAsync()

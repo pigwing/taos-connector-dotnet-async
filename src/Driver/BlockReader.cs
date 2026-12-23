@@ -342,9 +342,16 @@ namespace TDengine.Driver
             _headerOffset = (int)headerOffset;
         }
 
-        internal void SetBlock(byte[] block, int offset)
+        internal void SetBlock(byte[] block, int offset, int length)
         {
             if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset));
+            // A fragmented WebSocket message can occupy only part of a rented array.
+            ValidateRange(block, offset, length, "payload");
+            if (length < ColInfoOffset || ReadInt32(block, offset + RawBlockLengthOffset) != length)
+            {
+                throw new InvalidDataException("Raw block length does not match the fetch payload.");
+            }
+
             var previousOffset = _offset;
             _offset = offset;
             try

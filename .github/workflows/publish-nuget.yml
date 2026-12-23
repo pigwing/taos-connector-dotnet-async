@@ -1,0 +1,131 @@
+name: Publish NuGet
+
+on:
+  push:
+    branches:
+      - '3.0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nuget-publish-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+
+jobs:
+  verify:
+    if: github.repository == 'pigwing/taos-connector-dotnet-async' && github.ref == 'refs/heads/3.0'
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            6.0.x
+            10.0.x
+            11.0.x
+
+      - name: Run WebSocket async offline regressions
+        run: |
+          dotnet test test/Driver.Test/Driver.Test.csproj -c Release `
+            -p:GeneratePackageOnBuild=false --nologo `
+            --filter 'FullyQualifiedName~Offline' `
+            --logger 'trx;LogFilePrefix=websocket-offline' `
+            --results-directory "$env:RUNNER_TEMP/test-results" `
+            -- RunConfiguration.TreatNoTestsAsError=true
+          if ($LASTEXITCODE -ne 0) { throw 'WebSocket async regressions failed.' }
+          $results = @(Get-ChildItem "$env:RUNNER_TEMP/test-results" -Filter '*.trx')
+          if ($results.Count -ne 3) { throw 'Expected results for .NET 6, 10 and 11.' }
+          foreach ($result in $results) {
+            [xml]$trx = Get-Content -LiteralPath $result.FullName -Raw
+            $counts = $trx.TestRun.ResultSummary.Counters
+            if ([int]$counts.total -eq 0 -or $counts.passed -ne $counts.total) {
+              throw "Failed, skipped or missing tests in $($result.Name)."
+            }
+          }
+
+      - name: Pack all target frameworks
+        if: runner.os == 'Windows'
+        run: dotnet pack src/TDengine.csproj -c Release -p:GeneratePackageOnBuild=false --nologo -o artifacts/packages
+
+      - name: Verify package contents
+        if: runner.os == 'Windows'
+        run: ./.github/scripts/Verify-NuGetPackage.ps1 -ProjectPath src/TDengine.csproj -PackageDirectory artifacts/packages
+
+      - name: Upload verified package
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nuget-package
+          path: artifacts/packages/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: websocket-offline-${{ matrix.os }}
+          path: ${{ runner.temp }}/test-results/*.trx
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish:
+    name: Publish to nuget.org
+    needs: verify
+    if: github.repository == 'pigwing/taos-connector-dotnet-async' && github.ref == 'refs/heads/3.0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Download verified package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nuget-package
+          path: artifacts/packages
+
+      - name: Check package integrity
+        working-directory: artifacts/packages
+        run: sha256sum --check SHA256SUMS
+
+      - name: NuGet login (OIDC)
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: pigwing
+
+      - name: Push package
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: >-
+          dotnet nuget push artifacts/packages/*.nupkg
+          --api-key "$NUGET_API_KEY"
+          --source https://api.nuget.org/v3/index.json
+          --skip-duplicate

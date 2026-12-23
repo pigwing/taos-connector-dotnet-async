@@ -22,6 +22,9 @@ namespace TDengine.Driver.Client.Websocket
 
         public TimeSpan LeakDetectionThreshold { get; set; } = TimeSpan.Zero;
 
+        /// <summary>Capture a checkout stack every N leases, or 0 for warnings without stacks.</summary>
+        public int LeakStackTraceInterval { get; set; } = 1;
+
         public Action<WSClientAsyncPoolLeakEventArgs> LeakDetected { get; set; }
 
         internal WSClientAsyncPoolOptions CloneAndValidate()
@@ -91,6 +94,9 @@ namespace TDengine.Driver.Client.Websocket
                     "LeakDetectionThreshold must be within the supported timer range.");
             }
 
+            if (LeakStackTraceInterval < 0)
+                throw new ArgumentOutOfRangeException(nameof(LeakStackTraceInterval));
+
             return new WSClientAsyncPoolOptions
             {
                 MinIdle = MinIdle,
@@ -102,6 +108,7 @@ namespace TDengine.Driver.Client.Websocket
                 CreationRetryBackoff = CreationRetryBackoff,
                 MaxCreationRetryBackoff = MaxCreationRetryBackoff,
                 LeakDetectionThreshold = LeakDetectionThreshold,
+                LeakStackTraceInterval = LeakStackTraceInterval,
                 LeakDetected = LeakDetected
             };
         }

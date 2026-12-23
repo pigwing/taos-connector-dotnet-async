@@ -24,6 +24,14 @@ namespace TDengine.Driver.Client.Websocket
         private readonly ConnectionStringBuilder _builder;
         private List<FailoverAddress> _failoverAddresses;
         private readonly SemaphoreSlim _reconnectLock = new SemaphoreSlim(1, 1);
+        private volatile ReconnectRound _reconnectRound = new ReconnectRound();
+
+        private sealed class ReconnectRound
+        {
+            // Only read or written under _reconnectLock. Completed rounds are kept
+            // alive by their waiters, not by the client.
+            internal TryOpenContext Failure;
+        }
         private readonly object _addressLock = new object();
         private readonly object _disposeLock = new object();
         private readonly object _disposeCtsLock = new object();
@@ -595,13 +603,15 @@ namespace TDengine.Driver.Client.Websocket
                 ThrowIfDisposed();
                 using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeToken))
                 {
+                    var round = _reconnectRound;
                     await _reconnectLock.WaitAsync(linkedCts.Token).ConfigureAwait(false);
                     try
                     {
                         ThrowIfDisposed();
+                        linkedCts.Token.ThrowIfCancellationRequested();
                         if (_connection != null && _connection.IsAvailable())
                         {
-                            if (!force)
+                            if (!force || round != _reconnectRound)
                             {
                                 return;
                             }
@@ -612,18 +622,24 @@ namespace TDengine.Driver.Client.Websocket
                             }
                         }
 
+                        // A failed round belongs only to callers already queued for it.
+                        // Cancellation by the current opener does not poison the round.
+                        if (round.Failure != null)
+                            throw ReconnectFailure(round.Failure);
+
                         var preferredAddress = _addressLease?.Address;
                         var context = new TryOpenContext();
                         if (!await TryOpenAsync(GetFailoverAddresses(), _builder.ReconnectRetryCount,
                                     _builder.ReconnectIntervalMs, true, preferredAddress, linkedCts.Token, context)
                                 .ConfigureAwait(false))
                         {
-                            throw context.LastException == null
-                                ? new TDengineError((int)TDengineError.InternalErrorCode.WS_RECONNECT_FAILED,
-                                    "websocket connection reconnect failed")
-                                : new TDengineError((int)TDengineError.InternalErrorCode.WS_RECONNECT_FAILED,
-                                    "websocket connection reconnect failed", context.LastException);
+                            linkedCts.Token.ThrowIfCancellationRequested();
+                            _reconnectRound.Failure = context;
+                            _reconnectRound = new ReconnectRound();
+                            throw ReconnectFailure(context);
                         }
+
+                        _reconnectRound = new ReconnectRound();
                     }
                     finally
                     {
@@ -640,6 +656,14 @@ namespace TDengine.Driver.Client.Websocket
             {
                 ExitDisposeOperation();
             }
+        }
+
+        private static TDengineError ReconnectFailure(TryOpenContext context)
+        {
+            const int code = (int)TDengineError.InternalErrorCode.WS_RECONNECT_FAILED;
+            const string message = "websocket connection reconnect failed";
+            return context.LastException == null ? new TDengineError(code, message) :
+                new TDengineError(code, message, context.LastException);
         }
 
         public Task<IStmtAsync> StmtInitAsync()

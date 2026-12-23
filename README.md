@@ -20,12 +20,12 @@ The WebSocket async path does not require the local `taosc` native library. It i
 - Typed row getters, including `decimal` and `DateTimeOffset`.
 - `DECIMAL`, `DECIMAL64`, `VARBINARY`, `GEOMETRY`, and `BLOB` read/write support.
 - Uses `System.Text.Json` for protocol serialization and does not depend on Newtonsoft.Json.
-- Targets `net461`, `netstandard2.0`, `netstandard2.1`, and .NET 5 through .NET 10.
+- The current source targets `net461`, `netstandard2.0`, `netstandard2.1`, and .NET 5 through .NET 11.
 
 ## Installation
 
 ```bash
-dotnet add package TDengine.Connector.Async --version 3.2.1.7
+dotnet add package TDengine.Connector.Async --version 3.2.1.8
 ```
 
 The WebSocket endpoint is provided by `taosAdapter`. Its default non-TLS port is `6041`; deployments may expose a different port.
@@ -117,6 +117,8 @@ await client.ExecAsync("insert into meters values(now, 11.4, 221)", cancellation
 
 Configure a builder once and do not mutate it while it is being used concurrently. The complete normalized connection configuration, including credentials and pool settings, identifies a shared pool.
 
+Set `db` in the connection string for pooled workloads. A standalone `USE` changes the current session. The pool closes that physical connection when the lease and its children are released so the next borrower cannot inherit the database change.
+
 ### Pool options
 
 Time values accept invariant `TimeSpan` text such as `00:00:10`, suffixes such as `500ms`, `10s`, `2m`, or `1h`, and legacy bare numbers interpreted as milliseconds. `TimeSpan` text is recommended.
@@ -132,6 +134,7 @@ Time values accept invariant `TimeSpan` text such as `00:00:10`, suffixes such a
 | `poolCreationRetryBackoff` | `00:00:00.100` | Initial delay after connection creation failure. |
 | `poolMaxCreationRetryBackoff` | `00:00:02` | Maximum exponential creation retry delay. |
 | `poolLeakDetectionThreshold` | `0` | Lease duration before reporting a potential leak; `0` disables it. |
+| `poolLeakStackTraceInterval` | `1` | With leak detection enabled, capture a stack on every checkout (`1`), never (`0`), or every Nth checkout starting with the first. Unsampled leaks still emit warnings with an empty `StackTrace`. |
 
 Keep `minPoolSize` conservative. A pool exists per distinct normalized connection string, so every application process and database configuration has its own physical connections.
 
@@ -381,6 +384,8 @@ catch (TDengineError ex)
 
 Cancellation is propagated through connect, send, response wait, fetch, statement, pool acquire, and TMQ operations. If cancellation races with a write that has already begun sending, the connection is invalidated and the uncertain outcome is surfaced rather than silently retrying the write.
 
+Canceling a wait in `ReadAsync` does not discard the in-flight fetch. If the fetch itself fails with `RequestMayHaveBeenSent == true`, the cursor may already have advanced. Further reads throw `InvalidOperationException`. Dispose the rows and resume from a known position with a new query.
+
 When a debugger is configured to break on every thrown `WebSocketException`, it can stop on first-chance exceptions raised internally by `ManagedWebSocket` during a remote close or reconnect. An exception is an application failure only when it escapes the connector call; expected shutdown exceptions are observed and handled by the receive loop.
 
 ## Data Type Mapping
@@ -406,16 +411,38 @@ When a debugger is configured to break on every thrown `WebSocketException`, it 
 
 ## Compatibility
 
-The connector is built for:
+Building the current source with the .NET 11 SDK produces a NuGet package for the following frameworks.
 
 ```text
 net461; netstandard2.0; netstandard2.1;
-net5.0; net6.0; net7.0; net8.0; net9.0; net10.0
+net5.0; net6.0; net7.0; net8.0; net9.0; net10.0; net11.0
 ```
+
+Driver tests target `net6.0`, `net10.0`, and `net11.0`. Select `-f net10.0` or `-f net11.0` when running the WebSocket async stress project.
 
 WebSocket compression requires .NET 6 or later. `connectionTimezone` also requires .NET 6 or later and an IANA timezone ID such as `Asia/Shanghai`.
 
 Version `3.2.1.7` removes the previous `net45`/`net451` targets because `System.Text.Json` requires .NET Framework 4.6.1 or later. Use `net461` or a newer target.
+
+## Automated NuGet Publishing
+
+`.github/workflows/publish-nuget.yml` publishes `TDengine.Connector.Async` after a push to this repository's `3.0` branch. Before uploading, it runs the WebSocket async offline tests on Windows and Linux using .NET 6, 10 and 11, builds all package targets, and verifies the package contents and SHA-256 checksum. These checks do not replace the real-server integration and stress tests required for driver changes.
+
+The publishing job uses the `nuget` GitHub environment and NuGet Trusted Publishing through `NuGet/login` with `id-token: write`. No long-lived NuGet API key is required. The trusted publishing policy must match these exact values:
+
+| Setting | Value |
+| --- | --- |
+| Package owner / NuGet user | `pigwing` |
+| GitHub repository owner | `pigwing` |
+| Repository | `taos-connector-dotnet-async` |
+| Workflow file | `publish-nuget.yml` |
+| Environment | `nuget` |
+| Allowed package | `TDengine.Connector.Async` |
+| Scope | Push only new package versions |
+
+Create the `nuget` environment under the repository's Settings > Environments and restrict deployments to branch `3.0`. To release a new version, update `<Version>` in `src/TDengine.csproj` and the README installation commands, then commit and push to `3.0`. An existing package version is skipped without replacement. The workflow can also be retried using Run workflow on branch `3.0`.
+
+Before the first publish, verify the local package with `dotnet pack src/TDengine.csproj -c Release -p:GeneratePackageOnBuild=false -o artifacts/packages` and `pwsh -File .github/scripts/Verify-NuGetPackage.ps1`. Complete the NuGet policy before enabling the publishing workflow.
 
 ## Project Scope and Upstream
 

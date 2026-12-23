@@ -20,13 +20,6 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             _pooledBuffer = pooled ? message : null;
         }
 
-        internal AsyncWsMessage(string text, int byteLength)
-        {
-            Text = text ?? throw new ArgumentNullException(nameof(text));
-            MessageLength = byteLength;
-            MessageType = WebSocketMessageType.Text;
-        }
-
         internal AsyncWsMessage(Exception exception)
         {
             Exception = exception;
@@ -35,7 +28,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
 
         internal byte[] Message { get; }
         internal int MessageLength { get; }
-        internal string Text { get; }
+        internal ReadOnlySpan<byte> Payload => Message.AsSpan(0, MessageLength);
         internal WebSocketMessageType MessageType { get; }
         internal Exception Exception { get; }
 

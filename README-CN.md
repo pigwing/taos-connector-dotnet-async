@@ -20,12 +20,12 @@ WebSocket 异步路径不需要安装本地 `taosc` 动态库，只要应用能�
 - 补齐 typed getters，包括 `decimal` 和 `DateTimeOffset`。
 - 支持 `DECIMAL`、`DECIMAL64`、`VARBINARY`、`GEOMETRY`、`BLOB` 的读写。
 - 协议序列化使用 `System.Text.Json`，不依赖 Newtonsoft.Json。
-- 支持 `net461`、`netstandard2.0`、`netstandard2.1`，以及 .NET 5 到 .NET 10。
+- 当前源码支持 `net461`、`netstandard2.0`、`netstandard2.1`，以及 .NET 5 到 .NET 11。
 
 ## 安装
 
 ```bash
-dotnet add package TDengine.Connector.Async --version 3.2.1.7
+dotnet add package TDengine.Connector.Async --version 3.2.1.8
 ```
 
 WebSocket 服务由 `taosAdapter` 提供，非 TLS 默认端口为 `6041`，实际部署也可以映射为其他端口。
@@ -117,6 +117,8 @@ await client.ExecAsync("insert into meters values(now, 11.4, 221)", cancellation
 
 建议只配置一次 `ConnectionStringBuilder`，并发使用期间不要修改它。完整的标准化连接配置会标识一个共享池，其中包括凭据、数据库、地址和连接池参数。
 
+启用连接池时，建议用连接字符串的 `db` 指定数据库。单独执行 `USE` 会改变当前会话。为避免下一位借用者继承这次切库，连接池会在当前租约及其子资源全部释放后关闭这条物理连接。
+
 ### 连接池参数
 
 时间参数支持固定格式 `TimeSpan`，例如 `00:00:10`；也支持 `500ms`、`10s`、`2m`、`1h` 等后缀。为兼容旧调用方，纯数字会按毫秒解析。生产配置推荐使用明确的 `TimeSpan` 格式。
@@ -132,6 +134,7 @@ await client.ExecAsync("insert into meters values(now, 11.4, 221)", cancellation
 | `poolCreationRetryBackoff` | `00:00:00.100` | 创建连接失败后的初始等待时间。 |
 | `poolMaxCreationRetryBackoff` | `00:00:02` | 指数退避的最大等待时间。 |
 | `poolLeakDetectionThreshold` | `0` | 租约超过该时长后报告潜在泄漏；`0` 表示关闭。 |
+| `poolLeakStackTraceInterval` | `1` | 开启泄漏检测后，`1` 为每次借出采集调用栈，`0` 只告警不采集，`N` 从首个租约起每 N 次采集一次。未采样的告警仍会触发，`StackTrace` 为空字符串。 |
 
 `minPoolSize` 应按实际吞吐保守设置。不同进程、不同数据库或不同标准化连接配置都会建立独立连接池，并分别占用物理连接。
 
@@ -381,6 +384,8 @@ catch (TDengineError ex)
 
 取消会传递到连接、发送、等待响应、结果拉取、statement、连接池获取和 TMQ 操作。如果取消与已经开始发送的写请求发生竞争，连接会被标记失效，并向调用方暴露“不确定结果”，不会静默重试写入。
 
+仅取消 `ReadAsync` 的等待不会丢弃正在拉取的数据。若底层 fetch 失败且 `RequestMayHaveBeenSent == true`，服务端游标可能已经前移，继续读取会抛出 `InvalidOperationException`。请释放当前结果集，从已确认的位置重新查询。
+
 如果调试器勾选了对所有 `WebSocketException` 的“抛出时中断”，远端关闭或重连过程中，可能停在 `ManagedWebSocket` 内部抛出的 first-chance exception 上。只有异常最终逃逸出驱动调用时才代表应用操作失败；接收循环会观察并处理预期的关闭异常。
 
 ## 数据类型映射
@@ -406,16 +411,38 @@ catch (TDengineError ex)
 
 ## 兼容目标
 
-NuGet 包包含以下目标框架：
+使用 .NET 11 SDK 构建当前源码时，NuGet 包包含以下目标框架：
 
 ```text
 net461; netstandard2.0; netstandard2.1;
-net5.0; net6.0; net7.0; net8.0; net9.0; net10.0
+net5.0; net6.0; net7.0; net8.0; net9.0; net10.0; net11.0
 ```
+
+驱动测试覆盖 `net6.0`、`net10.0` 和 `net11.0`。运行 WebSocket 异步压测项目时，用 `-f net10.0` 或 `-f net11.0` 选择运行时。
 
 WebSocket 压缩要求 .NET 6 或更高版本。`connectionTimezone` 同样要求 .NET 6+，并且必须使用 `Asia/Shanghai` 这类 IANA 时区 ID。
 
 版本 `3.2.1.7` 移除了原来的 `net45`/`net451` 目标，因为 `System.Text.Json` 要求 .NET Framework 4.6.1 或更高版本。请使用 `net461` 或更高目标框架。
+
+## 自动发布 NuGet
+
+向本仓库的 `3.0` 分支推送后，`.github/workflows/publish-nuget.yml` 会自动发布 `TDengine.Connector.Async`。上传前会在 Windows 和 Linux 上分别使用 .NET 6、10、11 运行 WebSocket 异步离线测试，构建包内所有目标框架，并核对包内容与 SHA-256 校验和。这些检查不能替代驱动变更所需的真机集成测试和压力测试。
+
+发布任务使用 GitHub 的 `nuget` 环境，通过 `NuGet/login` 和 `id-token: write` 启用 NuGet Trusted Publishing，无需配置长期 NuGet API Key。信任策略必须与以下值一致：
+
+| 配置项 | 值 |
+| --- | --- |
+| Package Owner / NuGet 用户 | `pigwing` |
+| Repository Owner | `pigwing` |
+| Repository | `taos-connector-dotnet-async` |
+| Workflow File | `publish-nuget.yml` |
+| Environment | `nuget` |
+| 允许发布的包 | `TDengine.Connector.Async` |
+| 权限 | Push only new package versions |
+
+在 GitHub 仓库的 Settings > Environments 中创建 `nuget` 环境，并将允许部署的分支限制为 `3.0`。发布新版本时，更新 `src/TDengine.csproj` 的 `<Version>` 和 README 安装命令中的版本号，再提交并推送到 `3.0` 即可。已存在的版本会跳过上传，不会覆盖；也可在 `3.0` 分支上通过 Run workflow 重试。
+
+首次发布前，先执行 `dotnet pack src/TDengine.csproj -c Release -p:GeneratePackageOnBuild=false -o artifacts/packages` 和 `pwsh -File .github/scripts/Verify-NuGetPackage.ps1`，检查本地发布包；NuGet 信任策略配置完成后再启用发布流程。
 
 ## 项目范围与上游
 

@@ -135,6 +135,175 @@ namespace Driver.Test.Client.Query
         }
 
         [Fact]
+        public async Task CancellationBeforeFactoryReturnsItsTaskStillDisposesTheLateClient()
+        {
+            using var cancellation = new CancellationTokenSource();
+            var completed = NewCompletionSource<ITDengineClientAsync>();
+            var disposed = NewCompletionSource<bool>();
+            var late = new OfflineFakeClient(disposeAction: () => disposed.TrySetResult(true));
+            await using var pool = CreatePool(DefaultOptions(), _ =>
+            {
+                cancellation.Cancel();
+                return completed.Task;
+            });
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pool.AcquireAsync(cancellation.Token));
+            completed.SetResult(late);
+            await disposed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(1, late.DisposeCount);
+            Assert.Equal(0, pool.GetMetrics().TotalConnections);
+            Assert.Equal(0, pool.GetMetrics().ActiveConnections);
+        }
+
+        [Fact]
+        public async Task FailedCreationMakesCapacityAvailableToWaitingBorrower()
+        {
+            var first = NewCompletionSource<ITDengineClientAsync>();
+            var calls = 0;
+            await using var pool = CreatePool(DefaultOptions(), _ =>
+                Interlocked.Increment(ref calls) == 1 ? first.Task :
+                    Task.FromResult<ITDengineClientAsync>(new OfflineFakeClient()));
+            var creating = pool.AcquireAsync();
+            var waiting = pool.AcquireAsync();
+            Assert.Equal(1, pool.GetMetrics().ThreadsAwaitingConnection);
+            first.SetException(new InvalidOperationException("creation failed"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => creating);
+            await using var client = await waiting;
+            Assert.True(client.ConnectionAvailable());
+            Assert.Equal(2, calls);
+            Assert.Equal(0, pool.GetMetrics().ThreadsAwaitingConnection);
+        }
+
+        [Theory]
+        [InlineData("use other_db", true)]
+        [InlineData("  -- comment\n /* hint */ UsE `other_db`", true)]
+        [InlineData("/* use other_db */ select 'use other_db'", false)]
+        public async Task OnlyDatabaseChangesRetireTheSessionAfterExec(string sql, bool changed)
+        {
+            var calls = 0;
+            await using var pool = CreatePool(DefaultOptions(), _ =>
+                Task.FromResult<ITDengineClientAsync>(new OfflineFakeClient(++calls)));
+            await using (var lease = await pool.AcquireAsync())
+            {
+                await lease.ExecAsync(sql);
+                Assert.True(lease.ConnectionAvailable());
+                Assert.Equal(1, await lease.ExecAsync("insert into t values (now, 1)"));
+            }
+
+            Assert.Equal(changed ? 0 : 1, pool.GetMetrics().IdleConnections);
+            await using var next = await pool.AcquireAsync();
+            Assert.Equal(changed ? 2 : 1, calls);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task DatabaseChangeWaitsForChildrenBeforeRetiringSession(bool statement)
+        {
+            var physical = new OfflineFakeClient();
+            await using var pool = CreatePool(DefaultOptions(), _ =>
+                Task.FromResult<ITDengineClientAsync>(physical));
+            var lease = await pool.AcquireAsync();
+            IAsyncDisposable child;
+            if (statement)
+            {
+                var stmt = await lease.StmtInitAsync();
+                await stmt.PrepareAsync("USE other_db");
+                child = stmt;
+            }
+            else
+            {
+                child = await lease.QueryAsync("use other_db");
+            }
+
+            await lease.DisposeAsync();
+            Assert.Equal(0, physical.DisposeCount);
+            Assert.Equal(1, pool.GetMetrics().ActiveConnections);
+            await child.DisposeAsync();
+            Assert.Equal(1, physical.DisposeCount);
+            Assert.Equal(0, pool.GetMetrics().TotalConnections);
+        }
+
+        [Fact]
+        public void StackSamplingIsPartOfThePoolIdentityAndSnapshot()
+        {
+            const string connectionString = "protocol=WebSocket;host=localhost;pooling=true";
+            var first = new ConnectionStringBuilder(connectionString);
+            var second = new ConnectionStringBuilder(connectionString + ";poolLeakStackTraceInterval=32");
+            Assert.Equal(1, first.PoolLeakStackTraceInterval);
+            Assert.Equal(32, second.CreateSnapshot().CreateWebSocketAsyncPoolOptions().LeakStackTraceInterval);
+            Assert.NotEqual(WSClientAsyncPoolRegistry.BuildPoolKey(first),
+                WSClientAsyncPoolRegistry.BuildPoolKey(second));
+            Assert.True(second.Remove("poolLeakStackTraceInterval"));
+            Assert.Equal(1, second.PoolLeakStackTraceInterval);
+            Assert.Throws<ArgumentOutOfRangeException>(() => second.PoolLeakStackTraceInterval = -1);
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                new WSClientAsyncPoolOptions { LeakStackTraceInterval = -1 }.CloneAndValidate());
+        }
+
+        [Theory]
+        [InlineData(0, 0)]
+        [InlineData(1, 4)]
+        [InlineData(2, 2)]
+        public async Task StackSamplingDoesNotSampleLeakWarnings(int interval, int expectedStacks)
+        {
+            var reports = 0;
+            var stacks = 0;
+            var options = DefaultOptions();
+            options.LeakDetectionThreshold = TimeSpan.FromMilliseconds(1);
+            options.LeakStackTraceInterval = interval;
+            options.LeakDetected = args =>
+            {
+                if (!string.IsNullOrEmpty(args.StackTrace)) Interlocked.Increment(ref stacks);
+                Interlocked.Increment(ref reports);
+            };
+            await using var pool = CreatePool(options, _ =>
+                Task.FromResult<ITDengineClientAsync>(new OfflineFakeClient()));
+            for (var i = 0; i < 4; ++i)
+            {
+                await using var lease = await pool.AcquireAsync();
+                await Task.Delay(10);
+                await RunHousekeepingAsync(pool);
+                await RunHousekeepingAsync(pool);
+                await WaitForConditionAsync(() => Volatile.Read(ref reports) == i + 1, TimeSpan.FromSeconds(2));
+            }
+
+            Assert.Equal(4, reports);
+            Assert.Equal(expectedStacks, stacks);
+        }
+
+        [Fact]
+        public async Task HousekeepingDoesNotCaptureTheCreatingRequestsContext()
+        {
+            var local = new AsyncLocal<object?> { Value = new object() };
+            var original = local.Value;
+            var observed = NewCompletionSource<object?>();
+            var options = DefaultOptions();
+            options.MinIdle = 1;
+            await using var pool = CreatePool(options, _ =>
+            {
+                observed.TrySetResult(local.Value);
+                return Task.FromResult<ITDengineClientAsync>(new OfflineFakeClient());
+            });
+            Assert.Same(original, local.Value);
+            Assert.Null(await observed.Task.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Same(original, local.Value);
+        }
+
+        [Fact]
+        public void StartingBackgroundWorkPreservesAnAlreadySuppressedContext()
+        {
+            using (ExecutionContext.SuppressFlow())
+            {
+                using var pool = CreatePool(DefaultOptions(), _ =>
+                    Task.FromResult<ITDengineClientAsync>(new OfflineFakeClient()));
+                Assert.True(ExecutionContext.IsFlowSuppressed());
+            }
+
+            Assert.False(ExecutionContext.IsFlowSuppressed());
+        }
+
+        [Fact]
         public async Task UnavailableFactoryClientIsDisposedAndNotRegistered()
         {
             OfflineFakeClient? unavailable = null;
@@ -184,6 +353,66 @@ namespace Driver.Test.Client.Query
                 .ConfigureAwait(false);
 
             client.Dispose();
+        }
+
+        [Fact]
+        public async Task RegistryCannotRetireAnEntryWithAnInFlightAcquireOrActiveLease()
+        {
+            await using var pool = CreatePool(DefaultOptions(), _ =>
+                Task.FromResult<ITDengineClientAsync>(new OfflineFakeClient()));
+            var entry = new WSClientAsyncPoolRegistry.PoolEntry(() => pool);
+            Assert.True(entry.TryEnter());
+            Assert.False(entry.TryRetire(false));
+            var lease = await entry.GetPool().AcquireAsync();
+            entry.Exit();
+            await using (lease)
+            {
+                Assert.False(entry.TryRetire(false));
+                Assert.False(entry.IsRetired);
+                Assert.True(entry.TryEnter());
+                entry.Exit();
+            }
+
+            Assert.True(entry.TryRetire(false));
+            Assert.False(entry.TryEnter());
+        }
+
+        [Fact]
+        public async Task ConcurrentRegistryTrimAndCheckoutCannotBothSucceed()
+        {
+            await using var pool = CreatePool(DefaultOptions(), _ =>
+                Task.FromResult<ITDengineClientAsync>(new OfflineFakeClient()));
+            await using (await pool.AcquireAsync()) { }
+
+            for (var i = 0; i < 4096; i++)
+            {
+                // Pre-create the lazy entry so trim competes with a cached checkout.
+                var entry = new WSClientAsyncPoolRegistry.PoolEntry(() => pool);
+                _ = entry.GetPool();
+                var trim = Task.Run(() => entry.TryRetire(false));
+                if (!entry.TryEnter())
+                {
+                    await trim;
+                    continue;
+                }
+
+                ITDengineClientAsync lease;
+                try
+                {
+                    lease = await entry.GetPool().AcquireAsync();
+                }
+                finally
+                {
+                    entry.Exit();
+                }
+
+                await using (lease)
+                {
+                    Assert.False(await trim);
+                    Assert.False(entry.IsRetired);
+                    Assert.True(lease.ConnectionAvailable());
+                }
+            }
         }
 
         [Fact]
@@ -402,6 +631,39 @@ namespace Driver.Test.Client.Query
         }
 
         [Fact]
+        public async Task ConcurrentWarmupsWaitForTheSameMinimumIdleConnection()
+        {
+            var started = NewCompletionSource<bool>();
+            var release = NewCompletionSource<bool>();
+            var creations = 0;
+            using var pool = CreatePool(new WSClientAsyncPoolOptions
+            {
+                MinIdle = 1,
+                MaximumPoolSize = 4,
+                HousekeepingInterval = TimeSpan.FromMinutes(5)
+            }, async token =>
+            {
+                var id = Interlocked.Increment(ref creations);
+                started.TrySetResult(true);
+                await release.Task.WaitAsync(token).ConfigureAwait(false);
+                return new OfflineFakeClient(id);
+            });
+
+            // Hold the initial maintenance pass in its factory while both callers arrive.
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            var first = pool.WarmupAsync();
+            var second = pool.WarmupAsync();
+            Assert.False(first.IsCompleted);
+            Assert.False(second.IsCompleted);
+            release.SetResult(true);
+            await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(2));
+
+            Assert.Equal(1, Volatile.Read(ref creations));
+            Assert.Equal(1, pool.GetMetrics().IdleConnections);
+            Assert.Equal(1, pool.GetMetrics().TotalConnections);
+        }
+
+        [Fact]
         public async Task RecycledIdleConnectionsDoNotAccumulateQueueEntries()
         {
             var created = 0;
@@ -454,20 +716,30 @@ namespace Driver.Test.Client.Query
             var connection = GetOnlyPrivateDictionaryKey(pool, "_connections");
             var queuedField = connection.GetType().GetField("Queued",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-            var idleQueue = GetPrivateField<object>(pool, "_idleQueue");
-            var enqueue = idleQueue.GetType().GetMethod("Enqueue");
+            var queueLock = GetPrivateField<object>(pool, "_disposeLock");
             Assert.NotNull(queuedField);
-            Assert.NotNull(enqueue);
 
-            queuedField!.SetValue(connection, 1);
-            for (var i = 0; i < 5; i++)
+            // The initial maintenance pass can swap the queue and then refill it.
+            // Inject duplicates and inspect the final queue under its publication lock.
+            lock (queueLock)
             {
-                enqueue!.Invoke(idleQueue, new[] { connection });
+                var idleQueue = GetPrivateField<object>(pool, "_idleQueue");
+                var enqueue = idleQueue.GetType().GetMethod("Enqueue");
+                Assert.NotNull(enqueue);
+                queuedField!.SetValue(connection, 1);
+                for (var i = 0; i < 5; i++)
+                {
+                    enqueue!.Invoke(idleQueue, new[] { connection });
+                }
             }
 
             await RunHousekeepingAsync(pool).ConfigureAwait(false);
 
-            Assert.Equal(1, GetPrivateCollectionCount(pool, "_idleQueue"));
+            lock (queueLock)
+            {
+                Assert.Equal(1, GetPrivateCollectionCount(pool, "_idleQueue"));
+            }
+
             using (await pool.AcquireAsync().ConfigureAwait(false))
             {
             }
@@ -750,11 +1022,13 @@ namespace Driver.Test.Client.Query
                 Task.FromResult<ITDengineClientAsync>(new OfflineFakeClient()));
             var threadCache = GetPrivateField<object>(pool, "_threadCache");
             var idleSignal = GetPrivateField<SemaphoreSlim>(pool, "_idleSignal");
+            var minIdleGate = GetPrivateField<SemaphoreSlim>(pool, "_minIdleGate");
             var drainedSignal = GetPrivateField<SemaphoreSlim>(pool, "_operationsDrainedSignal");
 
             await pool.DisposeAsync().ConfigureAwait(false);
 
             Assert.Throws<ObjectDisposedException>(() => idleSignal.Wait(0));
+            Assert.Throws<ObjectDisposedException>(() => minIdleGate.Wait(0));
             Assert.Throws<ObjectDisposedException>(() => drainedSignal.Wait(0));
             var isValueCreated = threadCache.GetType().GetProperty("IsValueCreated");
             Assert.NotNull(isValueCreated);

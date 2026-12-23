@@ -245,8 +245,9 @@ namespace TDengine.Driver.Client
             return startOffset;
         }
 
-        private int WriteBindCol(TaosFieldE[] colFields, List<object>[] cols, int rows, byte[] buffer, int offset)
+        private int WriteBindCol(TaosFieldE[] colFields, Stmt2TableData table, int rows, byte[] buffer, int offset)
         {
+            var cols = table.Cols;
             var startOffset = offset;
             var haveLengthOffset = IsNullOffset + rows;
             var fixedBufferLengthOffset = haveLengthOffset + 1;
@@ -321,6 +322,15 @@ namespace TDengine.Driver.Client
                     WriteU32(buffer, startOffset + TotalLengthOffset, (uint)totalLength);
                     // write BufferLength
                     WriteU32(buffer, startOffset + variableBufferLengthOffset, (uint)totalVarBufferLength);
+                }
+                else if (table.FixedColumns?[colIndex] is Stmt2FixedColumn column)
+                {
+                    var size = checked(rows * TDengineConstant.TypeLengthMap[(TDengineDataType)colFields[colIndex].type]);
+                    totalLength = fixedBufferOffset + size;
+                    WriteU32(buffer, startOffset + TotalLengthOffset, (uint)totalLength);
+                    WriteU32(buffer, startOffset + fixedBufferLengthOffset, (uint)size);
+                    column.Write(buffer.AsSpan(startOffset + IsNullOffset, rows),
+                        buffer.AsSpan(startOffset + fixedBufferOffset, size), (TDenginePrecision)colFields[colIndex].precision);
                 }
                 else
                 {
@@ -589,7 +599,7 @@ namespace TDengine.Driver.Client
                         nextTagOffset = WriteBindTag(_tagFields, bindData.Tags, buffer, nextTagOffset);
                     }
 
-                    nextColumnOffset = WriteBindCol(colFields, bindData.Cols, bindData.Rows, buffer,
+                    nextColumnOffset = WriteBindCol(colFields, bindData, bindData.Rows, buffer,
                         nextColumnOffset);
                 }
 

@@ -14,6 +14,16 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             return JsonSerializer.Deserialize<T>(json, Options);
         }
 
+        internal static T DeserializeUtf8<T>(ReadOnlySpan<byte> json)
+        {
+            return JsonSerializer.Deserialize<T>(json, Options);
+        }
+
+        internal static byte[] SerializeUtf8<T>(T value)
+        {
+            return JsonSerializer.SerializeToUtf8Bytes(value, Options);
+        }
+
         internal static string Serialize<T>(T value)
         {
             return JsonSerializer.Serialize(value, Options);

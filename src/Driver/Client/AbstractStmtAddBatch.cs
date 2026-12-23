@@ -34,18 +34,19 @@ namespace TDengine.Driver.Client
 
             // check row count
             
-            var rowCount = _currentTableInfo.Cols[0].Count;
+            var rowCount = _currentTableInfo.Rows;
             for (var i = 0; i < _currentTableInfo.Cols.Length; i++)
             {
-                if (_currentTableInfo.Cols[i].Count == 0)
+                var count = _currentTableInfo.ColumnCount(i);
+                if (count == 0)
                 {
                     throw new InvalidOperationException($"Column at index {i} has no rows to add.");
                 }
 
-                if (_currentTableInfo.Cols[i].Count != rowCount)
+                if (count != rowCount)
                 {
                     throw new InvalidOperationException(
-                        $"Column at index {i} has a different row count than the first column. Expected {rowCount}, but got {_currentTableInfo.Cols[i].Count}.");
+                        $"Column at index {i} has a different row count than the first column. Expected {rowCount}, but got {count}.");
                 }
             }
 
@@ -81,8 +82,15 @@ namespace TDengine.Driver.Client
                 throw new InvalidOperationException("Current batch column count does not match the previous batch.");
             }
 
+            if ((target.FixedColumns == null) != (source.FixedColumns == null))
+            {
+                target.MaterializeFixedColumns();
+                source.MaterializeFixedColumns();
+            }
+
             for (var i = 0; i < source.Cols.Length; i++)
             {
+                target.FixedColumns?[i]?.Append(source.FixedColumns[i]);
                 target.Cols[i].AddRange(source.Cols[i]);
             }
         }

@@ -34,6 +34,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
         private readonly object _closeTaskLock = new object();
         private readonly object _closeCtsLock = new object();
         private Task _receiveLoopTask;
+        private byte[] _overflowProbe;
         private Task _closeTask;
         private volatile bool _exit;
         private int _disposed;
@@ -49,7 +50,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
         internal const int MaximumMessageSize = 256 * 1024 * 1024;
         internal const int MaximumTextMessageSize = 16 * 1024 * 1024;
         internal const int MaximumPendingRequests = 4096;
-        private const int ReceiveBufferSize = 8 * 1024;
+        private const int ReceiveBufferSize = 1024;
         internal const int MaximumIgnoredResponseIds = 8192;
 
         public WebSocketState State
@@ -123,7 +124,13 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                     linkedCts.CancelAfter(_connTimeout);
                     try
                     {
-                        await _client.ConnectAsync(new Uri(_addr), linkedCts.Token).ConfigureAwait(false);
+                        Task connect;
+                        using (WebSocketBackground.SuppressContextFlow())
+                        {
+                            connect = _client.ConnectAsync(new Uri(_addr), linkedCts.Token);
+                        }
+
+                        await connect.ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (_closeToken.IsCancellationRequested &&
                                                               !cancellationToken.IsCancellationRequested)
@@ -160,7 +167,11 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                         "websocket connection failed");
                 }
 
-                _receiveLoopTask = ReceiveLoop();
+                using (WebSocketBackground.SuppressContextFlow())
+                {
+                    _receiveLoopTask = ReceiveLoop();
+                }
+
                 try
                 {
                     var versionResp = await SendJsonBackJsonAsync<WSVersionReq, WSVersionResp>(
@@ -338,32 +349,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                 }
             }
 
-            responseMessage?.Dispose();
-
-            if (responseMessage == null || responseMessage.MessageType != WebSocketMessageType.Text)
-            {
-                throw CloseForUnexpectedMessage("receive unexpected websocket message type",
-                    DescribeMessage(reqId, responseMessage));
-            }
-
-            WSBaseResp resp;
-            string response = null;
-            try
-            {
-                response = responseMessage.Text;
-                resp = WsJson.Deserialize<WSBaseResp>(response);
-            }
-            catch (Exception e)
-            {
-                throw CloseForUnexpectedMessage("receive unexpected message",
-                    DescribeMessage(reqId, responseMessage) + ",error:" + e.Message);
-            }
-
-            if (resp == null)
-            {
-                throw CloseForUnexpectedMessage("receive empty json message",
-                    DescribeMessage(reqId, responseMessage));
-            }
+            var resp = ReadJsonResponse<WSBaseResp>(responseMessage, reqId, null);
 
             ValidateResponseRequestId(resp, reqId, "binary request error response");
             if (resp.Code == 0)
@@ -452,31 +438,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             var responseMessage = await SendBinaryAndWaitAsync(request, requestLength, reqId, returnToPool,
                     cancellationToken)
                 .ConfigureAwait(false);
-            responseMessage?.Dispose();
-
-            if (responseMessage == null || responseMessage.MessageType != WebSocketMessageType.Text)
-            {
-                throw CloseForUnexpectedMessage("receive unexpected binary message",
-                    DescribeMessage(reqId, responseMessage));
-            }
-
-            T resp;
-            try
-            {
-                var response = responseMessage.Text;
-                resp = WsJson.Deserialize<T>(response);
-            }
-            catch (Exception e)
-            {
-                throw CloseForUnexpectedMessage("receive unexpected json message: " + e.Message,
-                    DescribeMessage(reqId, responseMessage));
-            }
-
-            if (resp == null)
-            {
-                throw CloseForUnexpectedMessage("receive empty json message",
-                    DescribeMessage(reqId, responseMessage));
-            }
+            var resp = ReadJsonResponse<T>(responseMessage, reqId, null);
 
             ValidateResponseRequestId(resp, reqId, "binary response");
             if (expectedAction != null && !IsExpectedResponseAction(resp.Action, expectedAction))
@@ -509,32 +471,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             var request = SerializeJsonRequest(action, req);
             var responseMessage = await SendTextAndWaitAsync(request, reqId, cancellationToken)
                 .ConfigureAwait(false);
-            responseMessage?.Dispose();
-
-            if (responseMessage == null || responseMessage.MessageType != WebSocketMessageType.Text)
-            {
-                throw CloseForUnexpectedMessage("receive unexpected binary message",
-                    DescribeMessage(action, reqId, responseMessage));
-            }
-
-            T2 resp;
-            string response = null;
-            try
-            {
-                response = responseMessage.Text;
-                resp = WsJson.Deserialize<T2>(response);
-            }
-            catch (Exception e)
-            {
-                throw CloseForUnexpectedMessage($"receive unexpected message: {e.Message}",
-                    DescribeMessage(action, reqId, responseMessage));
-            }
-
-            if (resp == null)
-            {
-                throw CloseForUnexpectedMessage("receive empty json message",
-                    DescribeMessage(action, reqId, responseMessage));
-            }
+            var resp = ReadJsonResponse<T2>(responseMessage, reqId, action);
 
             ValidateResponseRequestId(resp, reqId, "json response");
             if (resp.Action != action)
@@ -569,32 +506,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                 }
             }
 
-            responseMessage?.Dispose();
-
-            if (responseMessage == null || responseMessage.MessageType != WebSocketMessageType.Text)
-            {
-                throw CloseForUnexpectedMessage("receive unexpected websocket message type",
-                    DescribeMessage(action, reqId, responseMessage));
-            }
-
-            WSBaseResp resp;
-            string response = null;
-            try
-            {
-                response = responseMessage.Text;
-                resp = WsJson.Deserialize<WSBaseResp>(response);
-            }
-            catch (Exception e)
-            {
-                throw CloseForUnexpectedMessage("receive unexpected message: " + e.Message,
-                    DescribeMessage(action, reqId, responseMessage));
-            }
-
-            if (resp == null)
-            {
-                throw CloseForUnexpectedMessage("receive empty json message",
-                    DescribeMessage(action, reqId, responseMessage));
-            }
+            var resp = ReadJsonResponse<WSBaseResp>(responseMessage, reqId, action);
 
             ValidateResponseRequestId(resp, reqId, "json request error response");
             if (resp.Action != action)
@@ -610,6 +522,32 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             }
 
             throw new TDengineError(resp.Code, resp.Message);
+        }
+
+        private T ReadJsonResponse<T>(AsyncWsMessage message, ulong reqId, string action) where T : IWSBaseResp
+        {
+            using (message)
+            {
+                if (message == null || message.MessageType != WebSocketMessageType.Text)
+                    throw CloseForUnexpectedMessage("receive unexpected websocket message type",
+                        DescribeMessage(action, reqId, message));
+
+                T response;
+                try
+                {
+                    response = WsJson.DeserializeUtf8<T>(message.Payload);
+                }
+                catch (Exception e)
+                {
+                    throw CloseForUnexpectedMessage("receive unexpected json message: " + e.Message,
+                        DescribeMessage(action, reqId, message));
+                }
+
+                if (response == null)
+                    throw CloseForUnexpectedMessage("receive empty json message",
+                        DescribeMessage(action, reqId, message));
+                return response;
+            }
         }
 
         private static string DescribeMessage(ulong reqId, AsyncWsMessage message)
@@ -652,9 +590,9 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             }
         }
 
-        private static string SerializeJsonRequest<T>(string action, T req)
+        private static byte[] SerializeJsonRequest<T>(string action, T req)
         {
-            return WsJson.Serialize(new WSActionReq<T>
+            return WsJson.SerializeUtf8(new WSActionReq<T>
             {
                 Action = action,
                 Args = req
@@ -787,18 +725,22 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             }
         }
 
-        private bool TryCancelPendingRequest(ulong reqId, out TaskCompletionSource<AsyncWsMessage> tcs)
+        private bool TryRemoveOwnedRequest(ulong reqId, TaskCompletionSource<AsyncWsMessage> owner,
+            bool ignoreLateResponse)
         {
             var closeConnection = false;
             lock (_exitLock)
             {
-                if (!_pendingRequests.TryRemove(reqId, out tcs))
+                // Dispatch releases the id before resuming its caller. Cleanup from
+                // that caller must never remove a newer request with the same id.
+                if (!_pendingRequests.TryGetValue(reqId, out var current) ||
+                    !ReferenceEquals(current, owner) || !_pendingRequests.TryRemove(reqId, out _))
                 {
                     return false;
                 }
 
                 _pendingRequestCount--;
-                if (!_exit)
+                if (ignoreLateResponse && !_exit)
                 {
                     closeConnection = !AddIgnoredResponseUnsafe(reqId);
                 }
@@ -812,29 +754,6 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             return true;
         }
 
-        private void RemovePendingRequestAfterUncertainSend(ulong reqId)
-        {
-            var closeConnection = false;
-            lock (_exitLock)
-            {
-                if (!_pendingRequests.TryRemove(reqId, out _))
-                {
-                    return;
-                }
-
-                _pendingRequestCount--;
-                if (!_exit)
-                {
-                    closeConnection = !AddIgnoredResponseUnsafe(reqId);
-                }
-            }
-
-            if (closeConnection)
-            {
-                DoClose(CreateIgnoredResponseLimitError());
-            }
-        }
-
         private static TaskCompletionSource<AsyncWsMessage> CreateTaskCompletionSource()
         {
 #if NET5_0_OR_GREATER || NETSTANDARD2_0_OR_GREATER
@@ -844,10 +763,19 @@ namespace TDengine.Driver.Impl.WebSocketMethods
 #endif
         }
 
-        private async Task<AsyncWsMessage> SendTextAndWaitAsync(string request, ulong reqId,
+        private async Task<AsyncWsMessage> SendTextAndWaitAsync(byte[] request, ulong reqId,
             CancellationToken cancellationToken)
         {
-            var tcs = AddTask(reqId);
+            TaskCompletionSource<AsyncWsMessage> tcs;
+            try
+            {
+                tcs = AddTask(reqId);
+            }
+            catch
+            {
+                Array.Clear(request, 0, request.Length);
+                throw;
+            }
             var responseClaimed = false;
             try
             {
@@ -857,7 +785,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                 }
                 catch (TDengineWebSocketRequestException e) when (e.RequestMayHaveBeenSent)
                 {
-                    RemovePendingRequestAfterUncertainSend(reqId);
+                    TryRemoveOwnedRequest(reqId, tcs, ignoreLateResponse: true);
                     throw;
                 }
 
@@ -867,9 +795,11 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             }
             finally
             {
-                TryRemoveTask(reqId, out _);
                 if (!responseClaimed)
+                {
+                    TryRemoveOwnedRequest(reqId, tcs, ignoreLateResponse: false);
                     DisposeAbandonedResponse(tcs.Task);
+                }
             }
         }
 
@@ -891,7 +821,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                     }
                     catch (TDengineWebSocketRequestException e) when (e.RequestMayHaveBeenSent)
                     {
-                        RemovePendingRequestAfterUncertainSend(reqId);
+                        TryRemoveOwnedRequest(reqId, tcs, ignoreLateResponse: true);
                         throw;
                     }
                 }
@@ -915,11 +845,10 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                     ReturnPooledBuffer(request, requestLength);
                 }
 
-                if (tcs != null)
+                if (tcs != null && !responseClaimed)
                 {
-                    TryRemoveTask(reqId, out _);
-                    if (!responseClaimed)
-                        DisposeAbandonedResponse(tcs.Task);
+                    TryRemoveOwnedRequest(reqId, tcs, ignoreLateResponse: false);
+                    DisposeAbandonedResponse(tcs.Task);
                 }
             }
         }
@@ -934,6 +863,15 @@ namespace TDengine.Driver.Impl.WebSocketMethods
         private async Task<AsyncWsMessage> WaitForResponseAsync(ulong reqId, TaskCompletionSource<AsyncWsMessage> tcs,
             CancellationToken cancellationToken)
         {
+            // Dispatch may already have completed while SendAsync was returning.
+            if (tcs.Task.Status == TaskStatus.RanToCompletion)
+            {
+                var completed = await tcs.Task.ConfigureAwait(false);
+                if (completed.Exception != null)
+                    throw CreateRequestException(reqId, true, completed.Exception);
+                return completed;
+            }
+
             if (!TryEnterCloseOperation())
             {
                 throw CreateRequestException(reqId, true,
@@ -946,9 +884,14 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                 using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closeToken))
                 {
                     linkedCts.CancelAfter(_readTimeout);
-                    var cancellationState = new PendingRequestCancellation(this, reqId);
+                    var cancellationState = new PendingRequestCancellation(this, reqId, tcs);
+#if NET5_0_OR_GREATER
+                    using (linkedCts.Token.UnsafeRegister(state => ((PendingRequestCancellation)state).Cancel(),
+                               cancellationState))
+#else
                     using (linkedCts.Token.Register(state => ((PendingRequestCancellation)state).Cancel(),
                                cancellationState))
+#endif
                     {
                         try
                         {
@@ -1056,7 +999,11 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                         }
 
                         sendStarted = true;
+#if NETSTANDARD2_1_OR_GREATER || NET5_0_OR_GREATER
+                        await _client.SendAsync(data.AsMemory(), messageType, true, linkedCts.Token).ConfigureAwait(false);
+#else
                         await _client.SendAsync(data, messageType, true, linkedCts.Token).ConfigureAwait(false);
+#endif
                     }
                     catch (TDengineWebSocketRequestException)
                     {
@@ -1132,33 +1079,23 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             }
         }
 
-        private async Task SendTextMessageAsync(string request, ulong reqId, CancellationToken cancellationToken)
+        private async Task SendTextMessageAsync(byte[] request, ulong reqId, CancellationToken cancellationToken)
         {
-            if (request == null) throw new ArgumentNullException(nameof(request));
-            cancellationToken.ThrowIfCancellationRequested();
-            byte[] rented = null;
-            var length = Utf8Encoding.GetByteCount(request);
-            if (length > MaximumTextMessageSize)
-            {
-                throw CreateRequestException(reqId, false,
-                    new ArgumentException($"WebSocket text message exceeds the {MaximumTextMessageSize} byte limit.",
-                        nameof(request)));
-            }
-
             try
             {
-                rented = ArrayPool<byte>.Shared.Rent(Math.Max(1, length));
-                Utf8Encoding.GetBytes(request, 0, request.Length, rented, 0);
-                var data = new ArraySegment<byte>(rented, 0, length);
-                await SendMessageAsync(data, WebSocketMessageType.Text, reqId, cancellationToken)
-                    .ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (request.Length > MaximumTextMessageSize)
+                    throw CreateRequestException(reqId, false,
+                        new ArgumentException($"WebSocket text message exceeds the {MaximumTextMessageSize} byte limit.",
+                            nameof(request)));
+
+                await SendMessageAsync(new ArraySegment<byte>(request), WebSocketMessageType.Text, reqId,
+                    cancellationToken).ConfigureAwait(false);
             }
             finally
             {
-                if (rented != null)
-                {
-                    ReturnPooledBuffer(rented, length);
-                }
+                // A connection request may carry credentials.
+                Array.Clear(request, 0, request.Length);
             }
         }
 
@@ -1187,14 +1124,12 @@ namespace TDengine.Driver.Impl.WebSocketMethods
         private async Task ReceiveLoop()
         {
             Exception exception = null;
-            byte[] buffer = null;
             try
             {
-                buffer = ArrayPool<byte>.Shared.Rent(ReceiveBufferSize);
                 while (State == WebSocketState.Open)
                 {
-                    var message = await ReceiveMessageAsync(buffer).ConfigureAwait(false);
-                    if (message.MessageType == WebSocketMessageType.Close)
+                    var message = await ReceiveMessageAsync().ConfigureAwait(false);
+                    if (message == null)
                     {
                         if (!IsClosing())
                         {
@@ -1208,11 +1143,12 @@ namespace TDengine.Driver.Impl.WebSocketMethods
 
                     try
                     {
-                        DispatchResponse(message);
+                        if (DispatchResponse(message))
+                            message = null;
                     }
                     finally
                     {
-                        message.Dispose();
+                        message?.Dispose();
                     }
                 }
             }
@@ -1229,122 +1165,82 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             }
             finally
             {
-                if (buffer != null)
-                {
-                    ReturnPooledBuffer(buffer, ReceiveBufferSize);
-                }
-
                 DoClose(exception);
             }
         }
 
-        private async Task<ReceivedMessage> ReceiveMessageAsync(byte[] buffer)
+#if NETSTANDARD2_1_OR_GREATER || NET5_0_OR_GREATER
+        private async ValueTask<AsyncWsMessage> ReceiveMessageAsync()
+#else
+        private async Task<AsyncWsMessage> ReceiveMessageAsync()
+#endif
         {
-            var result = await ReceiveFrameAsync(buffer).ConfigureAwait(false);
-            if (result.MessageType == WebSocketMessageType.Close)
-            {
-                return new ReceivedMessage(null, 0, WebSocketMessageType.Close, false);
-            }
-
-            if (result.EndOfMessage)
-            {
-                return new ReceivedMessage(CopyMessage(buffer, result.Count,
-                    GetMaximumIncomingMessageSize(result.MessageType)), result.Count, result.MessageType, false);
-            }
-
-            var messageType = result.MessageType;
-            var maximumMessageSize = GetMaximumIncomingMessageSize(messageType);
-            var messageLength = 0;
-            byte[] messageBuffer = null;
+            // Receive directly into the eventual owner's array. Only growth copies
+            // bytes; never expose the unused tail of a rented buffer to a decoder.
+            var buffer = ArrayPool<byte>.Shared.Rent(ReceiveBufferSize);
+            var length = 0;
+            var limit = MaximumMessageSize;
+            var type = WebSocketMessageType.Close;
             try
             {
-                messageBuffer = ArrayPool<byte>.Shared.Rent(Math.Min(maximumMessageSize,
-                    Math.Max(ReceiveBufferSize, result.Count)));
-                AppendFrame(buffer, result.Count, ref messageBuffer, ref messageLength, maximumMessageSize);
-                do
+                while (true)
                 {
-                    result = await ReceiveFrameAsync(buffer).ConfigureAwait(false);
-                    if (result.MessageType == WebSocketMessageType.Close)
+                    if (length == buffer.Length && length < limit)
                     {
-                        return new ReceivedMessage(null, 0, WebSocketMessageType.Close, false);
+                        var next = ArrayPool<byte>.Shared.Rent(Math.Min(limit, length * 2));
+                        buffer.AsSpan(0, length).CopyTo(next);
+                        ReturnPooledBuffer(buffer, length);
+                        buffer = next;
                     }
 
-                    if (result.MessageType != messageType)
+                    // At the limit, a final empty continuation is still legal.
+                    var overflow = length == limit;
+                    if (overflow && _overflowProbe == null)
+                        _overflowProbe = new byte[1];
+                    var segment = overflow
+                        ? new ArraySegment<byte>(_overflowProbe)
+                        : new ArraySegment<byte>(buffer, length, Math.Min(buffer.Length, limit) - length);
+#if NETSTANDARD2_1_OR_GREATER || NET5_0_OR_GREATER
+                    var result = await _client.ReceiveAsync(segment.AsMemory(), CancellationToken.None)
+                        .ConfigureAwait(false);
+#else
+                    var result = await _client.ReceiveAsync(segment, CancellationToken.None).ConfigureAwait(false);
+#endif
+                    if (result.MessageType == WebSocketMessageType.Close)
+                        return null;
+
+                    if (!overflow)
+                        length += result.Count;
+                    if (type == WebSocketMessageType.Close)
+                    {
+                        type = result.MessageType;
+                        limit = type == WebSocketMessageType.Text ? MaximumTextMessageSize : MaximumMessageSize;
+                    }
+                    else if (type != result.MessageType)
                     {
                         throw new TDengineError((int)TDengineError.InternalErrorCode.WS_UNEXPECTED_MESSAGE,
                             "websocket message type changed between fragments");
                     }
 
-                    AppendFrame(buffer, result.Count, ref messageBuffer, ref messageLength, maximumMessageSize);
-                } while (!result.EndOfMessage);
+                    if (length > limit || (overflow && result.Count != 0))
+                        throw new TDengineError((int)TDengineError.InternalErrorCode.WS_UNEXPECTED_MESSAGE,
+                            $"websocket message exceeds the {limit} byte limit");
 
-                var completed = new ReceivedMessage(messageBuffer, messageLength, messageType, true);
-                messageBuffer = null;
-                return completed;
+                    if (!result.EndOfMessage)
+                        continue;
+
+                    var message = new AsyncWsMessage(buffer, length, type, true);
+                    buffer = null;
+                    return message;
+                }
             }
             finally
             {
-                if (messageBuffer != null)
-                {
-                    ReturnPooledBuffer(messageBuffer, messageLength);
-                }
+                // A failed receive can write bytes before reporting a count. The
+                // success path transfers ownership and clears only the actual payload.
+                if (buffer != null)
+                    ReturnPooledBuffer(buffer, buffer.Length);
             }
-        }
-
-        private static int GetMaximumIncomingMessageSize(WebSocketMessageType messageType)
-        {
-            return messageType == WebSocketMessageType.Text ? MaximumTextMessageSize : MaximumMessageSize;
-        }
-
-        private static byte[] CopyMessage(byte[] source, int count, int maximumMessageSize)
-        {
-            if (count < 0 || count > maximumMessageSize)
-            {
-                throw new TDengineError((int)TDengineError.InternalErrorCode.WS_UNEXPECTED_MESSAGE,
-                    $"websocket message exceeds the {maximumMessageSize} byte limit");
-            }
-
-            if (count == 0)
-            {
-                return new byte[0];
-            }
-
-            var result = new byte[count];
-            Buffer.BlockCopy(source, 0, result, 0, count);
-            return result;
-        }
-
-        private static void AppendFrame(byte[] source, int count, ref byte[] destination, ref int length,
-            int maximumMessageSize)
-        {
-            if (count < 0 || length > maximumMessageSize - count)
-            {
-                throw new TDengineError((int)TDengineError.InternalErrorCode.WS_UNEXPECTED_MESSAGE,
-                    $"websocket message exceeds the {maximumMessageSize} byte limit");
-            }
-
-            var requiredLength = length + count;
-            if (requiredLength > destination.Length)
-            {
-                var doubledLength = destination.Length > maximumMessageSize / 2
-                    ? maximumMessageSize
-                    : destination.Length * 2;
-                var newLength = Math.Max(requiredLength, doubledLength);
-                var replacement = ArrayPool<byte>.Shared.Rent(newLength);
-                Buffer.BlockCopy(destination, 0, replacement, 0, length);
-                ReturnPooledBuffer(destination, length);
-                destination = replacement;
-            }
-
-            Buffer.BlockCopy(source, 0, destination, length, count);
-            length = requiredLength;
-        }
-
-        private async Task<WebSocketReceiveResult> ReceiveFrameAsync(byte[] buffer)
-        {
-            return await _client.ReceiveAsync(new ArraySegment<byte>(buffer, 0, ReceiveBufferSize),
-                    CancellationToken.None)
-                .ConfigureAwait(false);
         }
 
         private bool IsExpectedLocalCloseException(Exception exception)
@@ -1373,27 +1269,28 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             return false;
         }
 
-        private void DispatchResponse(ReceivedMessage message)
+        // True transfers exclusive buffer ownership to the waiting request.
+        private bool DispatchResponse(AsyncWsMessage message)
         {
             TaskCompletionSource<AsyncWsMessage> tcs;
-            var bytes = message.Bytes;
+            var bytes = message.Message;
             switch (message.MessageType)
             {
                 case WebSocketMessageType.Binary:
-                    if (message.Length < 16)
+                    if (message.MessageLength < 16)
                     {
                         throw new TDengineError((int)TDengineError.InternalErrorCode.WS_UNEXPECTED_MESSAGE,
-                            $"binary message length is less than 16, length:{message.Length}");
+                            $"binary message length is less than 16, length:{message.MessageLength}");
                     }
 
                     var flag = ReadUInt64FromBytes(bytes, 0);
                     var reqId = ReadUInt64FromBytes(bytes, 8);
                     if (flag == 0xffffffffffffffff)
                     {
-                        if (message.Length < 34)
+                        if (message.MessageLength < 34)
                         {
                             throw new TDengineError((int)TDengineError.InternalErrorCode.WS_UNEXPECTED_MESSAGE,
-                                $"binary raw block message length is less than 34, length:{message.Length}");
+                                $"binary raw block message length is less than 34, length:{message.MessageLength}");
                         }
 
                         reqId = ReadUInt64FromBytes(bytes, 26);
@@ -1401,11 +1298,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
 
                     if (TryRemoveTask(reqId, out tcs))
                     {
-                        var response = message.TransferBinary();
-                        if (!tcs.TrySetResult(response))
-                        {
-                            response.Dispose();
-                        }
+                        return tcs.TrySetResult(message);
                     }
                     else if (!RemoveIgnoredResponse(reqId))
                     {
@@ -1416,12 +1309,10 @@ namespace TDengine.Driver.Impl.WebSocketMethods
 
                     break;
                 case WebSocketMessageType.Text:
-                    string text;
                     ulong responseRequestId;
                     try
                     {
-                        text = Utf8Encoding.GetString(bytes, 0, message.Length);
-                        responseRequestId = ReadResponseRequestId(text);
+                        responseRequestId = ReadResponseRequestId(bytes, message.MessageLength);
                     }
                     catch (Exception e)
                     {
@@ -1431,11 +1322,11 @@ namespace TDengine.Driver.Impl.WebSocketMethods
 
                     if (TryRemoveTask(responseRequestId, out tcs))
                     {
-                        tcs.TrySetResult(new AsyncWsMessage(text, message.Length));
+                        return tcs.TrySetResult(message);
                     }
                     else if (RemoveIgnoredResponse(responseRequestId))
                     {
-                        var resp = WsJson.Deserialize<WSDispatchResp>(text);
+                        var resp = WsJson.DeserializeUtf8<WSDispatchResp>(message.Payload);
                         if (resp == null || resp.ReqId != responseRequestId)
                         {
                             throw new TDengineError((int)TDengineError.InternalErrorCode.WS_UNEXPECTED_MESSAGE,
@@ -1446,7 +1337,7 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                     }
                     else
                     {
-                        var cleanupResponse = WsJson.Deserialize<WSDispatchResp>(text);
+                        var cleanupResponse = WsJson.DeserializeUtf8<WSDispatchResp>(message.Payload);
                         if (cleanupResponse != null && cleanupResponse.ReqId == responseRequestId &&
                             IsOneWayResponse(cleanupResponse.Action))
                         {
@@ -1466,6 +1357,8 @@ namespace TDengine.Driver.Impl.WebSocketMethods
                     throw new TDengineError((int)TDengineError.InternalErrorCode.WS_UNEXPECTED_MESSAGE,
                         "receive unexpected message type");
             }
+
+            return false;
         }
 
         private void ScheduleLateResponseCleanup(WSDispatchResp response)
@@ -1540,76 +1433,61 @@ namespace TDengine.Driver.Impl.WebSocketMethods
             }
         }
 
-        private static ulong ReadResponseRequestId(string text)
+        private static readonly byte[] RequestIdProperty = Encoding.ASCII.GetBytes("req_id");
+
+        private static bool IsRequestIdProperty(ref Utf8JsonReader reader)
         {
-            using (var document = JsonDocument.Parse(text, new JsonDocumentOptions
+            // Match WsJson's case-insensitive binding, including escaped names.
+            // ValueSpan is contiguous because we parse a single receive buffer.
+            var name = reader.ValueSpan;
+            if (name.Length != RequestIdProperty.Length)
+                return name.Length > RequestIdProperty.Length && name.IndexOf((byte)'\\') >= 0 &&
+                       string.Equals(reader.GetString(), "req_id", StringComparison.OrdinalIgnoreCase);
+
+            for (var i = 0; i < name.Length; i++)
+            {
+                var value = name[i];
+                if (value >= 'A' && value <= 'Z') value += 'a' - 'A';
+                if (value != RequestIdProperty[i]) return false;
+            }
+            return true;
+        }
+
+        internal static ulong ReadResponseRequestId(byte[] bytes, int length)
+        {
+            // The JSON reader can skip invalid UTF-8 inside ignored strings.
+            Utf8Encoding.GetCharCount(bytes, 0, length);
+            var reader = new Utf8JsonReader(bytes.AsSpan(0, length), new JsonReaderOptions
             {
                 AllowTrailingCommas = true,
                 CommentHandling = JsonCommentHandling.Skip
-            }))
+            });
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                throw new JsonException("WebSocket response is not a JSON object.");
+
+            var valid = false;
+            ulong id = 0;
+            while (reader.Read())
             {
-                var root = document.RootElement;
-                if (root.ValueKind != JsonValueKind.Object)
-                    throw new JsonException("WebSocket response is not a JSON object.");
-
-                if (!root.TryGetProperty("req_id", out var requestIdElement))
-                    throw new JsonException("WebSocket response has no request id.");
-
-                if (requestIdElement.ValueKind == JsonValueKind.Number &&
-                    requestIdElement.TryGetUInt64(out var requestId))
+                if (reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != 1)
+                    continue;
+                if (!IsRequestIdProperty(ref reader))
                 {
-                    return requestId;
+                    reader.Skip();
+                    continue;
                 }
 
-                if (requestIdElement.ValueKind == JsonValueKind.String &&
-                    ulong.TryParse(requestIdElement.GetString(), NumberStyles.None,
-                        CultureInfo.InvariantCulture, out requestId))
-                {
-                    return requestId;
-                }
-
-                throw new JsonException("WebSocket response has an invalid request id.");
-            }
-        }
-
-        private sealed class ReceivedMessage : IDisposable
-        {
-            private byte[] _bytes;
-            private bool _pooled;
-
-            public ReceivedMessage(byte[] bytes, int length, WebSocketMessageType messageType, bool pooled)
-            {
-                _bytes = bytes;
-                Length = length;
-                MessageType = messageType;
-                _pooled = pooled;
+                // As in WsJson, the last top-level occurrence wins.
+                if (!reader.Read()) throw new JsonException("Missing request id value.");
+                valid = reader.TokenType == JsonTokenType.Number && reader.TryGetUInt64(out id) ||
+                        reader.TokenType == JsonTokenType.String &&
+                        ulong.TryParse(reader.GetString(), NumberStyles.None, CultureInfo.InvariantCulture, out id);
+                reader.Skip();
             }
 
-            public byte[] Bytes => _bytes;
-
-            public int Length { get; }
-
-            public WebSocketMessageType MessageType { get; }
-
-            public AsyncWsMessage TransferBinary()
-            {
-                var bytes = _bytes;
-                if (bytes == null)
-                    throw new InvalidOperationException("The WebSocket message was already transferred.");
-                var pooled = _pooled;
-                var result = new AsyncWsMessage(bytes, Length, MessageType, pooled);
-                _bytes = null;
-                _pooled = false;
-                return result;
-            }
-
-            public void Dispose()
-            {
-                if (_pooled && _bytes != null)
-                    ReturnPooledBuffer(_bytes, Length);
-                _bytes = null;
-                _pooled = false;
-            }
+            if (!valid)
+                throw new JsonException("WebSocket response has a missing or invalid request id.");
+            return id;
         }
 
         private sealed class WSDispatchResp : WSBaseResp
@@ -1637,20 +1515,23 @@ namespace TDengine.Driver.Impl.WebSocketMethods
         {
             private readonly BaseConnectionAsync _connection;
             private readonly ulong _requestId;
+            private readonly TaskCompletionSource<AsyncWsMessage> _owner;
 
-            internal PendingRequestCancellation(BaseConnectionAsync connection, ulong requestId)
+            internal PendingRequestCancellation(BaseConnectionAsync connection, ulong requestId,
+                TaskCompletionSource<AsyncWsMessage> owner)
             {
                 _connection = connection;
                 _requestId = requestId;
+                _owner = owner;
             }
 
             internal void Cancel()
             {
-                if (_connection.TryCancelPendingRequest(_requestId, out var pending))
+                if (_connection.TryRemoveOwnedRequest(_requestId, _owner, ignoreLateResponse: true))
                 {
                     // The response may race with connection shutdown. The caller must
                     // always be released even when the late response no longer needs tracking.
-                    pending.TrySetCanceled();
+                    _owner.TrySetCanceled();
                 }
             }
         }

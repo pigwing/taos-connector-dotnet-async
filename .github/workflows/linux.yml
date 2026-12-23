@@ -124,15 +124,12 @@ jobs:
 
   test_build:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        dotnet: [ '6.0.x', '5.0.x' ]
-    name: Build C# ${{ matrix.dotnet }}
+    name: Build C# (.NET 11 SDK)
     steps:
       - name: Setup dotnet
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: ${{ matrix.dotnet }}
+          dotnet-version: '11.0.x'
 
       - name: checkout
         uses: actions/checkout@v4
@@ -156,10 +153,7 @@ jobs:
   test_unit:
     runs-on: ubuntu-latest
     needs: build
-    strategy:
-      matrix:
-        dotnet: [ '6.0.x', '5.0.x' ]
-    name: test unit ${{ matrix.dotnet }}
+    name: Test .NET 6, 10 and 11
     steps:
       - name: get cache server by pr
         if: github.event_name == 'pull_request'
@@ -208,7 +202,10 @@ jobs:
       - name: Setup dotnet
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: ${{ matrix.dotnet }}
+          dotnet-version: |
+            6.0.x
+            10.0.x
+            11.0.x
 
 
       - name: Restore dependencies
@@ -230,14 +227,17 @@ jobs:
 
       - name: test
         id: test
+        env:
+          TEST_HOST: '127.0.0.1'
+          TEST_WS_PORT: '6041'
         run: |
-          sudo dotnet test --logger "console;verbosity=detailed" --collect:"XPlat Code Coverage" --results-directory:./testresults
+          dotnet test --logger "console;verbosity=detailed" --collect:"XPlat Code Coverage" --results-directory ./testresults
         timeout-minutes: 15
 
       - uses: actions/upload-artifact@v4
         if: always() && (steps.test.outcome == 'failure' || steps.test.outcome == 'cancelled')
         with:
-          name: ${{ runner.os }}-${{ matrix.dotnet }}-log
+          name: ${{ runner.os }}-dotnet-log
           path: /var/log/taos/
 
       - name: get coverage files

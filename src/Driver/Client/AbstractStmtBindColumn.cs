@@ -238,8 +238,22 @@ namespace TDengine.Driver.Client
                     localArrays[i] = CheckColumns(arrays[i], _colFields[i],i);
                 }
 
+                // The little-endian WebSocket wire format permits bulk primitive copies.
+                // Row bindings and big-endian systems keep the general conversion path.
+                var typed = UseTypedColumnSnapshots && BitConverter.IsLittleEndian &&
+                            (_currentTableInfo.FixedColumns != null || !_currentTableInfo.IsColSet);
                 for (int i = 0; i < localArrays.Length; i++)
                 {
+                    if (typed && !TDengineConstant.IsStmtVarDataType((byte)_colFields[i].type))
+                    {
+                        if (_currentTableInfo.FixedColumns == null)
+                            _currentTableInfo.FixedColumns = new Stmt2FixedColumn[localArrays.Length];
+                        var column = _currentTableInfo.FixedColumns[i] ??
+                            (_currentTableInfo.FixedColumns[i] = new Stmt2FixedColumn());
+                        column.Add(localArrays[i]);
+                        continue;
+                    }
+
                     for (var j = 0; j < localArrays[i].Length; j++)
                     {
                         _currentTableInfo.Cols[i].Add(SnapshotBindValue(localArrays[i].GetValue(j)));

@@ -305,6 +305,8 @@ namespace TDengine.Driver.Client.Websocket
             }
         }
 
+        internal override bool UseTypedColumnSnapshots => true;
+
         public override void BindColumn(TaosFieldE[] fields, params Array[] arrays)
         {
             using (EnterSynchronousOperation())

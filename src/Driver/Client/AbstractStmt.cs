@@ -6,6 +6,7 @@ namespace TDengine.Driver.Client
     {
         public string TableName;
         public List<object>[] Cols;
+        internal Stmt2FixedColumn[] FixedColumns;
         public object[] Tags;
         
         public Stmt2TableData(List<object>[] cols)
@@ -14,13 +15,23 @@ namespace TDengine.Driver.Client
             Cols = cols;
         }
 
-        public bool IsColSet => Cols != null && Cols.Length > 0 && Cols[0] != null && Cols[0].Count > 0;
-        public int Rows => IsColSet ? Cols[0].Count : 0;
+        internal int ColumnCount(int column) => FixedColumns?[column]?.Count ?? Cols[column].Count;
+        public bool IsColSet => Rows > 0;
+        public int Rows => Cols != null && Cols.Length > 0 && Cols[0] != null ? ColumnCount(0) : 0;
+
+        internal void MaterializeFixedColumns()
+        {
+            if (FixedColumns == null) return;
+            for (var i = 0; i < FixedColumns.Length; i++)
+                FixedColumns[i]?.AppendTo(Cols[i]);
+            FixedColumns = null;
+        }
     }
     
     public abstract partial class AbstractStmt : IStmt
     {
         private readonly int _binaryHeaderLength;
+        internal virtual bool UseTypedColumnSnapshots => false;
         private string _sql = string.Empty;
         private bool _isInsert;
         private int _fieldsCount;
@@ -113,6 +124,7 @@ namespace TDengine.Driver.Client
                 info.Cols[i] = null;
             }
             info.Tags = null;
+            info.FixedColumns = null;
             info.TableName = string.Empty;
             // return to cache
             if (_tableInfoQueue.Count < MaxCachedTableInfos)

@@ -26,6 +26,7 @@ namespace TDengine.Driver.Client.Websocket
             new ConcurrentDictionary<PoolLease, byte>();
         private readonly ThreadLocal<ThreadCacheSlot> _threadCache;
         private readonly SemaphoreSlim _idleSignal = new SemaphoreSlim(0);
+        private readonly SemaphoreSlim _minIdleGate = new SemaphoreSlim(1, 1);
         private readonly SemaphoreSlim _operationsDrainedSignal = new SemaphoreSlim(0, 1);
         private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
         private readonly object _disposeLock = new object();
@@ -39,6 +40,7 @@ namespace TDengine.Driver.Client.Websocket
         private int _maintenanceConnections;
         private int _poolOperations;
         private int _pendingWakeups;
+        private int _leakSampleSequence;
         private long _acquireCount;
         private long _acquireTimeoutCount;
         private long _creationCount;
@@ -77,7 +79,10 @@ namespace TDengine.Driver.Client.Websocket
             _clientFactory = clientFactory;
             _connectionValidator = connectionValidator ?? ValidateClientAsync;
             _threadCache = new ThreadLocal<ThreadCacheSlot>(() => new ThreadCacheSlot(), false);
-            _housekeepingTask = Task.Run(() => HousekeepingLoopAsync(_disposeCts.Token));
+            using (WebSocketBackground.SuppressContextFlow())
+            {
+                _housekeepingTask = Task.Run(() => HousekeepingLoopAsync(_disposeCts.Token));
+            }
         }
 
         public Task<ITDengineClientAsync> AcquireAsync()
@@ -96,10 +101,37 @@ namespace TDengine.Driver.Client.Websocket
             try
             {
                 var startTimestamp = Stopwatch.GetTimestamp();
+                cancellationToken.ThrowIfCancellationRequested();
+                var remaining = _options.ConnectionTimeout;
+                // A ready lease needs neither a linked cancellation source nor a timer.
+                if (TryAcquireIdleConnection(out var ready))
+                {
+                    if (IsClientAvailable(ready) && !IsExpired(ready))
+                    {
+                        if (!cancellationToken.IsCancellationRequested && GetElapsed(startTimestamp) < remaining)
+                            return await CreateLeaseAsync(ready, startTimestamp).ConfigureAwait(false);
+
+                        await ReleaseCanceledActivatedConnectionAsync(ready, true).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await CloseActiveConnection(ready, IsExpired(ready), true).ConfigureAwait(false);
+                    }
+
+                    ThrowIfDisposed();
+                    cancellationToken.ThrowIfCancellationRequested();
+                    remaining -= GetElapsed(startTimestamp);
+                    if (remaining <= TimeSpan.Zero)
+                    {
+                        Interlocked.Increment(ref _acquireTimeoutCount);
+                        throw new TimeoutException("Timed out waiting for a WebSocket async connection from the pool.");
+                    }
+                }
+
                 using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
                            _disposeCts.Token))
                 {
-                    linkedCts.CancelAfter(_options.ConnectionTimeout);
+                    linkedCts.CancelAfter(remaining);
                     return await AcquireCoreAsync(startTimestamp, linkedCts.Token, cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -120,48 +152,7 @@ namespace TDengine.Driver.Client.Websocket
                 {
                     try
                     {
-                        while (Volatile.Read(ref _idleConnections) < _options.MinIdle &&
-                               Volatile.Read(ref _totalConnections) < _options.MaximumPoolSize &&
-                               Volatile.Read(ref _disposed) == 0)
-                        {
-                            linkedCts.Token.ThrowIfCancellationRequested();
-                            if (!TryReserveConnectionSlot())
-                            {
-                                return;
-                            }
-
-                            PooledConnection connection = null;
-                            try
-                            {
-                                connection = await CreateConnectionWithTimeoutAsync(PooledConnection.StateActive,
-                                        linkedCts.Token)
-                                    .ConfigureAwait(false);
-                                if (Volatile.Read(ref _disposed) == 1)
-                                {
-                                    throw new ObjectDisposedException(nameof(WSClientAsyncPool));
-                                }
-
-                                await ReturnIdleConnectionAsync(connection, true).ConfigureAwait(false);
-                                connection = null;
-                            }
-                            catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested &&
-                                                                    !cancellationToken.IsCancellationRequested)
-                            {
-                                await CleanupFailedCreationAsync(connection, true).ConfigureAwait(false);
-                                throw new ObjectDisposedException(nameof(WSClientAsyncPool));
-                            }
-                            catch (OperationCanceledException)
-                            {
-                                await CleanupFailedCreationAsync(connection, true).ConfigureAwait(false);
-                                throw;
-                            }
-                            catch
-                            {
-                                await CleanupFailedCreationAsync(connection, true).ConfigureAwait(false);
-                                Interlocked.Increment(ref _creationFailureCount);
-                                throw;
-                            }
-                        }
+                        await EnsureMinIdleAsync(linkedCts.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested &&
                                                             !cancellationToken.IsCancellationRequested)
@@ -325,6 +316,12 @@ namespace TDengine.Driver.Client.Websocket
                             continue;
                         }
 
+                        // A creation failure can release capacity before this waiter was counted.
+                        if (Volatile.Read(ref _totalConnections) < _options.MaximumPoolSize)
+                        {
+                            continue;
+                        }
+
                         await _idleSignal.WaitAsync(operationToken).ConfigureAwait(false);
                         Interlocked.Decrement(ref _pendingWakeups);
                     }
@@ -361,7 +358,10 @@ namespace TDengine.Driver.Client.Websocket
                 throw new ObjectDisposedException(nameof(WSClientAsyncPool));
             }
 
-            var lease = new PoolLease(this, connection, _options.LeakDetectionThreshold > TimeSpan.Zero);
+            var interval = _options.LeakStackTraceInterval;
+            var captureStack = _options.LeakDetectionThreshold > TimeSpan.Zero && interval > 0 &&
+                (interval == 1 || unchecked((uint)(Interlocked.Increment(ref _leakSampleSequence) - 1)) % interval == 0);
+            var lease = new PoolLease(this, connection, captureStack);
             _activeLeases.TryAdd(lease, 0);
             if (Volatile.Read(ref _disposed) == 1)
             {
@@ -487,7 +487,8 @@ namespace TDengine.Driver.Client.Websocket
                 return await clientTask.ConfigureAwait(false);
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
+            // The factory is already running. Register even if cancellation occurred
+            // inside the factory, so its eventual result always has an owner.
             var cancellationCompletion = CreateBooleanCompletionSource();
             using (cancellationToken.Register(state =>
                        ((TaskCompletionSource<bool>)state).TrySetResult(true), cancellationCompletion))
@@ -564,11 +565,11 @@ namespace TDengine.Driver.Client.Websocket
                 }
             }
 
-            foreach (var registered in _connections.Keys)
+            foreach (var registered in _connections)
             {
-                if (TryActivateCachedConnection(registered))
+                if (TryActivateCachedConnection(registered.Key))
                 {
-                    connection = registered;
+                    connection = registered.Key;
                     return true;
                 }
             }
@@ -850,8 +851,14 @@ namespace TDengine.Driver.Client.Websocket
         {
             ReportLeakedConnections();
             await MaintainIdleConnectionsAsync(cancellationToken).ConfigureAwait(false);
-            await EnsureMinIdleAsync(cancellationToken).ConfigureAwait(false);
-            CompactIdleQueue();
+            try
+            {
+                await EnsureMinIdleAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                CompactIdleQueue();
+            }
         }
 
         private void CompactIdleQueue()
@@ -1135,35 +1142,48 @@ namespace TDengine.Driver.Client.Websocket
 
         private async Task EnsureMinIdleAsync(CancellationToken cancellationToken)
         {
-            while (Volatile.Read(ref _idleConnections) < _options.MinIdle &&
-                   Volatile.Read(ref _totalConnections) < _options.MaximumPoolSize &&
-                   Volatile.Read(ref _disposed) == 0)
+            if (_options.MinIdle == 0)
             {
-                if (!TryReserveConnectionSlot())
-                {
-                    return;
-                }
+                return;
+            }
 
-                PooledConnection connection = null;
-                try
+            // Manual warmup and housekeeping must not fill the same deficit twice.
+            await _minIdleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                while (Volatile.Read(ref _idleConnections) < _options.MinIdle &&
+                       Volatile.Read(ref _disposed) == 0)
                 {
-                    connection = await CreateConnectionWithTimeoutAsync(PooledConnection.StateActive, cancellationToken)
-                        .ConfigureAwait(false);
-                    await ReturnIdleConnectionAsync(connection, true).ConfigureAwait(false);
-                    connection = null;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!TryReserveConnectionSlot())
+                    {
+                        return;
+                    }
+
+                    PooledConnection connection = null;
+                    try
+                    {
+                        connection = await CreateConnectionWithTimeoutAsync(PooledConnection.StateActive,
+                            cancellationToken).ConfigureAwait(false);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        ThrowIfDisposed();
+                        await ReturnIdleConnectionAsync(connection, true).ConfigureAwait(false);
+                    }
+                    catch (Exception e)
+                    {
+                        await CleanupFailedCreationAsync(connection, true).ConfigureAwait(false);
+                        if (!(e is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                        {
+                            Interlocked.Increment(ref _creationFailureCount);
+                        }
+
+                        throw;
+                    }
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    await CleanupFailedCreationAsync(connection, true).ConfigureAwait(false);
-                    throw;
-                }
-                catch (Exception e)
-                {
-                    await CleanupFailedCreationAsync(connection, true).ConfigureAwait(false);
-                    Interlocked.Increment(ref _creationFailureCount);
-                    TracePoolFailure("WSClientAsyncPool failed to create a minimum idle connection", e);
-                    return;
-                }
+            }
+            finally
+            {
+                _minIdleGate.Release();
             }
         }
 
@@ -1183,18 +1203,18 @@ namespace TDengine.Driver.Client.Websocket
                     continue;
                 }
 
-                var args = new WSClientAsyncPoolLeakEventArgs(elapsed, activeLease.CheckoutStackTrace);
                 var callback = _options.LeakDetected;
                 try
                 {
+                    var stack = activeLease.CheckoutStackTrace?.ToString() ?? string.Empty;
                     if (callback != null)
                     {
-                        callback(args);
+                        callback(new WSClientAsyncPoolLeakEventArgs(elapsed, stack));
                     }
                     else
                     {
                         Trace.TraceWarning("Potential WSClientAsyncPool connection leak. Elapsed: " +
-                                           elapsed + Environment.NewLine + activeLease.CheckoutStackTrace);
+                                           elapsed + Environment.NewLine + stack);
                     }
                 }
                 catch (Exception e)
@@ -1242,6 +1262,7 @@ namespace TDengine.Driver.Client.Websocket
             _disposeCts.Dispose();
             _threadCache.Dispose();
             _idleSignal.Dispose();
+            _minIdleGate.Dispose();
             _operationsDrainedSignal.Dispose();
         }
 
@@ -1769,20 +1790,62 @@ namespace TDengine.Driver.Client.Websocket
                 _pool = pool;
                 Connection = connection;
                 CheckoutTimestamp = Stopwatch.GetTimestamp();
-                CheckoutStackTrace = captureStackTrace ? Environment.StackTrace : string.Empty;
+                // Defer frame formatting until the lease actually triggers a warning.
+                CheckoutStackTrace = captureStackTrace ? new StackTrace(1, true) : null;
             }
 
             internal PooledConnection Connection { get; }
 
             internal long CheckoutTimestamp { get; }
 
-            internal string CheckoutStackTrace { get; }
+            internal StackTrace CheckoutStackTrace { get; }
 
             internal bool IsInvalidated => Volatile.Read(ref _invalidated) == 1;
 
             internal void MarkConnectionInvalidated()
             {
                 Volatile.Write(ref _invalidated, 1);
+            }
+
+            internal void TrackDatabaseChange(string sql)
+            {
+                if (string.IsNullOrEmpty(sql)) return;
+
+                // USE changes the server session even if the caller never receives
+                // its reply. Keep the session for this lease only, including children.
+                var i = 0;
+                while (i < sql.Length)
+                {
+                    var c = sql[i];
+                    if (char.IsWhiteSpace(c) || c == '\uFEFF' || c == ';')
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    if (c == '#' || (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-'))
+                    {
+                        while (i < sql.Length && sql[i] != '\n' && sql[i] != '\r') i++;
+                        continue;
+                    }
+
+                    if (c == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
+                    {
+                        var end = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                        if (end < 0) return;
+                        i = end + 2;
+                        continue;
+                    }
+
+                    if ((c == 'u' || c == 'U') && sql.Length - i >= 3 &&
+                        string.Compare(sql, i, "use", 0, 3, StringComparison.OrdinalIgnoreCase) == 0 &&
+                        (i + 3 == sql.Length || (!char.IsLetterOrDigit(sql[i + 3]) && sql[i + 3] != '_')))
+                    {
+                        MarkConnectionInvalidated();
+                    }
+
+                    return;
+                }
             }
 
             internal WebSocketState State
@@ -2117,6 +2180,7 @@ namespace TDengine.Driver.Client.Websocket
                 IRowsAsync rows = null;
                 try
                 {
+                    _lease.TrackDatabaseChange(query);
                     rows = await _lease.Connection.Client.QueryAsync(query, reqId, cancellationToken)
                         .ConfigureAwait(false);
                     if (rows == null)
@@ -2174,6 +2238,7 @@ namespace TDengine.Driver.Client.Websocket
                 _lease.AddClientOperationReference();
                 try
                 {
+                    _lease.TrackDatabaseChange(query);
                     var affected = await _lease.Connection.Client.ExecAsync(query, reqId, cancellationToken)
                         .ConfigureAwait(false);
                     _lease.ThrowIfReturnedAfterOperation(nameof(PooledTDengineClientAsync));
@@ -2684,6 +2749,7 @@ namespace TDengine.Driver.Client.Websocket
                 try
                 {
                     ThrowIfDisposed();
+                    _lease.TrackDatabaseChange(query);
                     await _inner.PrepareAsync(query, cancellationToken).ConfigureAwait(false);
                     ThrowIfDisposedAfterOperation();
                 }

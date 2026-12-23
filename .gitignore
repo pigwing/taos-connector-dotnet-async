@@ -38,6 +38,8 @@ examples/FrameWork45/FrameWork45.csproj.user
 mono_crash.*
 
 # Build results
+*.nupkg
+artifacts/
 [Dd]ebug/
 [Dd]ebugPublic/
 [Rr]elease/

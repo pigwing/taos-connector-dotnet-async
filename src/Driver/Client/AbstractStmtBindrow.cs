@@ -205,6 +205,7 @@ namespace TDengine.Driver.Client
                 }
 
                 CheckRowValue(row, _colFields);
+                _currentTableInfo.MaterializeFixedColumns();
                 for (var i = 0; i < row.Length; i++)
                 {
                     _currentTableInfo.Cols[i].Add(SnapshotBindValue(row[i]));

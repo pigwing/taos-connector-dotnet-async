@@ -245,6 +245,12 @@ namespace Driver.Test.Client.Query
         }
 
         [Fact]
+        public async Task WebSocketAsyncStmtReprepareAfterDisconnectTest()
+        {
+            await StmtReprepareAfterDisconnectAsyncTest(_wsConnectString);
+        }
+
+        [Fact]
         public async Task WebSocketAsyncStmtAddBatchResetsColumnStateTest()
         {
             var db = "ws_stmt_add_batch_state_test";

@@ -386,14 +386,15 @@ namespace TDengine.Driver.Impl.WebSocketMethods
         {
             reqId = NormalizeRequestId(reqId);
             ValidateTopicVgroupIds(tvIds);
+            var requested = new List<WSTopicVgroupId>(tvIds);
             var response = await SendJsonBackJsonAsync<WSTMQCommittedReq, WSTMQCommittedResp>(
                 WSTMQAction.TMQCommitted,
                 new WSTMQCommittedReq
                 {
                     ReqId = reqId,
-                    TopicVgroupIds = new List<WSTopicVgroupId>(tvIds)
+                    TopicVgroupIds = requested
                 }, reqId, cancellationToken).ConfigureAwait(false);
-            ValidateOffsetResponse(response.Committed, tvIds.Count, "committed");
+            ValidateOffsetResponse(response.Committed, requested.Count, "committed");
             return response;
         }
 
@@ -418,13 +419,14 @@ namespace TDengine.Driver.Impl.WebSocketMethods
         {
             reqId = NormalizeRequestId(reqId);
             ValidateTopicVgroupIds(tvIds);
+            var requested = new List<WSTopicVgroupId>(tvIds);
             var response = await SendJsonBackJsonAsync<WSTMQPositionReq, WSTMQPositionResp>(WSTMQAction.TMQPosition,
                 new WSTMQPositionReq
                 {
                     ReqId = reqId,
-                    TopicVgroupIds = new List<WSTopicVgroupId>(tvIds)
+                    TopicVgroupIds = requested
                 }, reqId, cancellationToken).ConfigureAwait(false);
-            ValidateOffsetResponse(response.Position, tvIds.Count, "position");
+            ValidateOffsetResponse(response.Position, requested.Count, "position");
             return response;
         }
 

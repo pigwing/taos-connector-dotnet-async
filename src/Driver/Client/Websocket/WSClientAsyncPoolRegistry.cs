@@ -25,7 +25,15 @@ namespace TDengine.Driver.Client.Websocket
         private static readonly object MutationLock = new object();
         private static readonly WaitCallback DisposeEntriesCallback = DisposeEntriesInBackground;
         private static long _lastTrimTimestamp;
-        private static readonly Timer TrimTimer = new Timer(ScheduledTrim, null, TrimInterval, TrimInterval);
+        private static readonly Timer TrimTimer = CreateTrimTimer();
+
+        private static Timer CreateTrimTimer()
+        {
+            using (WebSocketBackground.SuppressContextFlow())
+            {
+                return new Timer(ScheduledTrim, null, TrimInterval, TrimInterval);
+            }
+        }
 
         internal static async Task<ITDengineClientAsync> AcquireAsync(ConnectionStringBuilder builder,
             CancellationToken cancellationToken)
@@ -75,9 +83,21 @@ namespace TDengine.Driver.Client.Websocket
         {
             if (builder == null) throw new ArgumentNullException(nameof(builder));
             var key = GetPoolIdentity(builder).Key;
-            if (!Pools.TryGetValue(key, out var entry) || !entry.TryEnter())
+            if (!Pools.TryGetValue(key, out var entry))
             {
                 return null;
+            }
+
+            if (!entry.TryEnter())
+            {
+                // A trim can temporarily close admission and then find an active lease.
+                lock (MutationLock)
+                {
+                    if (!Pools.TryGetValue(key, out entry) || !entry.TryEnter())
+                    {
+                        return null;
+                    }
+                }
             }
 
             try
@@ -425,6 +445,7 @@ namespace TDengine.Driver.Client.Websocket
                 hasher.Append("poolCreationRetryBackoff", builder.PoolCreationRetryBackoff);
                 hasher.Append("poolMaxCreationRetryBackoff", builder.PoolMaxCreationRetryBackoff);
                 hasher.Append("poolLeakDetectionThreshold", builder.PoolLeakDetectionThreshold);
+                hasher.Append("poolLeakStackTraceInterval", builder.PoolLeakStackTraceInterval);
                 return hasher.Complete();
             }
         }
@@ -588,63 +609,36 @@ namespace TDengine.Driver.Client.Websocket
 
             internal bool TryRetire(bool force)
             {
-                if (Volatile.Read(ref _retired) != 0)
-                {
-                    return false;
-                }
-
-                if (!force)
-                {
-                    if (Volatile.Read(ref _users) != 0)
-                    {
-                        return false;
-                    }
-
-                    if (_pool.IsValueCreated)
-                    {
-                        WSClientAsyncPoolMetrics metrics = null;
-                        var poolIsUsable = true;
-                        try
-                        {
-                            var pool = _pool.Value;
-                            if (pool == null)
-                            {
-                                poolIsUsable = false;
-                            }
-                            else
-                            {
-                                metrics = pool.GetMetrics();
-                                if (metrics == null)
-                                {
-                                    poolIsUsable = false;
-                                }
-                            }
-                        }
-                        catch
-                        {
-                            poolIsUsable = false;
-                        }
-
-                        if (!poolIsUsable)
-                        {
-                            Interlocked.Exchange(ref _disposeRequested, 1);
-                        }
-                        else if (metrics.ActiveConnections != 0 || metrics.ThreadsAwaitingConnection != 0 ||
-                                 metrics.MaintenanceConnections != 0)
-                        {
-                            return false;
-                        }
-                    }
-                }
-
+                // Close admission before taking the metrics snapshot. Otherwise an
+                // entire checkout can finish between the snapshot and the user check.
                 if (Interlocked.CompareExchange(ref _retired, 1, 0) != 0)
                 {
                     return false;
                 }
 
-                if (force || Volatile.Read(ref _users) == 0)
+                if (force)
                 {
                     return true;
+                }
+
+                if (Volatile.Read(ref _users) == 0)
+                {
+                    if (!_pool.IsValueCreated)
+                    {
+                        return true;
+                    }
+
+                    if (!TryGetMetrics(out var metrics))
+                    {
+                        Interlocked.Exchange(ref _disposeRequested, 1);
+                        return true;
+                    }
+
+                    if (metrics.ActiveConnections == 0 && metrics.ThreadsAwaitingConnection == 0 &&
+                        metrics.MaintenanceConnections == 0)
+                    {
+                        return true;
+                    }
                 }
 
                 Volatile.Write(ref _retired, 0);

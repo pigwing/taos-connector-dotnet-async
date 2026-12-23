@@ -20,6 +20,24 @@ namespace Driver.Test.Client.Query
         private static readonly Type[] ProtocolTypes = GetProtocolTypes();
 
         [Fact]
+        public void Utf8SerializerMatchesStringSerializerForEveryProtocolModel()
+        {
+            var check = typeof(WebSocketJsonContractOffline).GetMethod(nameof(CheckUtf8),
+                BindingFlags.Static | BindingFlags.NonPublic)!;
+            foreach (var type in ProtocolTypes)
+                check.MakeGenericMethod(type).Invoke(null, null);
+        }
+
+        private static void CheckUtf8<T>()
+        {
+            var model = (T)CreateObject(typeof(T), new HashSet<Type>());
+            var bytes = WsJson.SerializeUtf8(model);
+            Assert.Equal(Encoding.UTF8.GetBytes(WsJson.Serialize(model)), bytes);
+            var restored = WsJson.DeserializeUtf8<T>(bytes);
+            AssertEquivalent(model!, restored!, typeof(T), typeof(T).Name);
+        }
+
+        [Fact]
         public void EveryConcreteProtocolModelHasExplicitUniqueWireNames()
         {
             Assert.NotEmpty(ProtocolTypes);
@@ -165,14 +183,14 @@ namespace Driver.Test.Client.Query
         [InlineData("{\"req_id\":18446744073709551615}", ulong.MaxValue)]
         [InlineData("{\"req_id\":\"18446744073709551615\"}", ulong.MaxValue)]
         [InlineData("{/* comment */\"req_id\":\"42\",}", 42UL)]
+        [InlineData("{\"REQ_ID\":42}", 42UL)]
+        [InlineData("{\"req_id\":1,\"R\\u0045q_Id\":\"9\"}", 9UL)]
+        [InlineData("{\"nested\":{\"req_id\":1},\"req_id\":2,\"req_id\":3}", 3UL)]
+        [InlineData("{\"req_id\":{},\"req\\u005fid\":\"7\"}", 7UL)]
         public void RequestIdFastParserAcceptsWireCompatibleForms(string json, ulong expected)
         {
-            var parser = typeof(BaseConnectionAsync).GetMethod("ReadResponseRequestId",
-                BindingFlags.NonPublic | BindingFlags.Static);
-
-            Assert.NotNull(parser);
-            var actual = parser!.Invoke(null, new object[] { json });
-            Assert.Equal(expected, actual);
+            var bytes = Encoding.UTF8.GetBytes(json + "ignored buffer tail");
+            Assert.Equal(expected, BaseConnectionAsync.ReadResponseRequestId(bytes, Encoding.UTF8.GetByteCount(json)));
         }
 
         [Theory]
@@ -181,15 +199,25 @@ namespace Driver.Test.Client.Query
         [InlineData("{}")]
         [InlineData("{\"req_id\":-1}")]
         [InlineData("{\"req_id\":\"not-a-number\"}")]
+        [InlineData("{\"req_id\":1,\"req_id\":null}")]
+        [InlineData("{\"req_id\":1,\"REQ_ID\":null}")]
+        [InlineData("{\"req\\u007fid\":1}")]
+        [InlineData("{\"nested\":[{\"req_id\":1}]}")]
+        [InlineData("{\"req_id\":1}{}")]
+        [InlineData("{\"req_id\":1,\"bad\":[")]
         public void RequestIdFastParserRejectsInvalidForms(string json)
         {
-            var parser = typeof(BaseConnectionAsync).GetMethod("ReadResponseRequestId",
-                BindingFlags.NonPublic | BindingFlags.Static);
+            var bytes = Encoding.UTF8.GetBytes(json);
+            Assert.ThrowsAny<JsonException>(() => BaseConnectionAsync.ReadResponseRequestId(bytes, bytes.Length));
+        }
 
-            Assert.NotNull(parser);
-            var exception = Assert.Throws<TargetInvocationException>(() =>
-                parser!.Invoke(null, new object[] { json }));
-            Assert.IsType<JsonException>(exception.InnerException);
+        [Fact]
+        public void RequestIdParserRejectsInvalidUtf8InIgnoredField()
+        {
+            var bytes = Encoding.UTF8.GetBytes("{\"req_id\":42,\"other\":\"x\"}");
+            bytes[^3] = 0xff;
+            Assert.Throws<DecoderFallbackException>(() =>
+                BaseConnectionAsync.ReadResponseRequestId(bytes, bytes.Length));
         }
 
         private static Type[] GetProtocolTypes()

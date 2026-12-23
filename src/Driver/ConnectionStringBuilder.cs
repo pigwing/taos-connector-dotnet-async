@@ -39,6 +39,7 @@ namespace TDengine.Driver
         private const string PoolCreationRetryBackoffKey = "poolCreationRetryBackoff";
         private const string PoolMaxCreationRetryBackoffKey = "poolMaxCreationRetryBackoff";
         private const string PoolLeakDetectionThresholdKey = "poolLeakDetectionThreshold";
+        private const string PoolLeakStackTraceIntervalKey = "poolLeakStackTraceInterval";
 
 
         private enum KeysEnum
@@ -72,6 +73,7 @@ namespace TDengine.Driver
             PoolCreationRetryBackoff,
             PoolMaxCreationRetryBackoff,
             PoolLeakDetectionThreshold,
+            PoolLeakStackTraceInterval,
             Total
         }
 
@@ -105,6 +107,7 @@ namespace TDengine.Driver
         private TimeSpan _poolCreationRetryBackoff = TimeSpan.FromMilliseconds(100);
         private TimeSpan _poolMaxCreationRetryBackoff = TimeSpan.FromSeconds(2);
         private TimeSpan _poolLeakDetectionThreshold = TimeSpan.Zero;
+        private int _poolLeakStackTraceInterval = 1;
 
         private static readonly IReadOnlyList<string> KeysList;
         private static readonly IReadOnlyDictionary<string, KeysEnum> KeysDict;
@@ -141,6 +144,7 @@ namespace TDengine.Driver
             list[(int)KeysEnum.PoolCreationRetryBackoff] = PoolCreationRetryBackoffKey;
             list[(int)KeysEnum.PoolMaxCreationRetryBackoff] = PoolMaxCreationRetryBackoffKey;
             list[(int)KeysEnum.PoolLeakDetectionThreshold] = PoolLeakDetectionThresholdKey;
+            list[(int)KeysEnum.PoolLeakStackTraceInterval] = PoolLeakStackTraceIntervalKey;
             KeysList = list;
 
             KeysDict = new Dictionary<string, KeysEnum>((int)KeysEnum.Total + 10, StringComparer.OrdinalIgnoreCase)
@@ -189,6 +193,7 @@ namespace TDengine.Driver
                 ["maxCreationRetryBackoff"] = KeysEnum.PoolMaxCreationRetryBackoff,
                 [PoolLeakDetectionThresholdKey] = KeysEnum.PoolLeakDetectionThreshold,
                 ["leakDetectionThreshold"] = KeysEnum.PoolLeakDetectionThreshold,
+                [PoolLeakStackTraceIntervalKey] = KeysEnum.PoolLeakStackTraceInterval,
             };
         }
 
@@ -562,6 +567,18 @@ namespace TDengine.Driver
             }
         }
 
+        /// <summary>Capture a checkout stack every N leases, or 0 for warnings without stacks.</summary>
+        public int PoolLeakStackTraceInterval
+        {
+            get => _poolLeakStackTraceInterval;
+            set
+            {
+                if (value < 0)
+                    throw new ArgumentOutOfRangeException(PoolLeakStackTraceIntervalKey);
+                base[PoolLeakStackTraceIntervalKey] = _poolLeakStackTraceInterval = value;
+            }
+        }
+
         public TimeSpan PoolLeakDetectionThreshold
         {
             get => _poolLeakDetectionThreshold;
@@ -723,6 +740,9 @@ namespace TDengine.Driver
                 case KeysEnum.PoolLeakDetectionThreshold:
                     PoolLeakDetectionThreshold = GetPoolTimeSpan(value, PoolLeakDetectionThresholdKey);
                     return;
+                case KeysEnum.PoolLeakStackTraceInterval:
+                    PoolLeakStackTraceInterval = Convert.ToInt32(value, CultureInfo.InvariantCulture);
+                    return;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(index), index, "set value error");
             }
@@ -790,6 +810,8 @@ namespace TDengine.Driver
                     return PoolMaxCreationRetryBackoff;
                 case KeysEnum.PoolLeakDetectionThreshold:
                     return PoolLeakDetectionThreshold;
+                case KeysEnum.PoolLeakStackTraceInterval:
+                    return PoolLeakStackTraceInterval;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(index), index, "get value error");
             }
@@ -898,6 +920,9 @@ namespace TDengine.Driver
                     return;
                 case KeysEnum.PoolLeakDetectionThreshold:
                     _poolLeakDetectionThreshold = TimeSpan.Zero;
+                    return;
+                case KeysEnum.PoolLeakStackTraceInterval:
+                    _poolLeakStackTraceInterval = 1;
                     return;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(index), index, null);
@@ -1031,7 +1056,8 @@ namespace TDengine.Driver
                 HousekeepingInterval = PoolHousekeepingInterval,
                 CreationRetryBackoff = PoolCreationRetryBackoff,
                 MaxCreationRetryBackoff = PoolMaxCreationRetryBackoff,
-                LeakDetectionThreshold = PoolLeakDetectionThreshold
+                LeakDetectionThreshold = PoolLeakDetectionThreshold,
+                LeakStackTraceInterval = PoolLeakStackTraceInterval
             };
         }
 
@@ -1066,7 +1092,8 @@ namespace TDengine.Driver
                 PoolHousekeepingInterval = PoolHousekeepingInterval,
                 PoolCreationRetryBackoff = PoolCreationRetryBackoff,
                 PoolMaxCreationRetryBackoff = PoolMaxCreationRetryBackoff,
-                PoolLeakDetectionThreshold = PoolLeakDetectionThreshold
+                PoolLeakDetectionThreshold = PoolLeakDetectionThreshold,
+                PoolLeakStackTraceInterval = PoolLeakStackTraceInterval
             };
 
             if (_timezoneExplicit)

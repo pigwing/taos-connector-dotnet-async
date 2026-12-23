@@ -11,7 +11,7 @@ var password = Environment.GetEnvironmentVariable("TEST_PASSWORD") ?? "taosdata"
 var sharedWorkers = ReadPositiveInt("STRESS_SHARED_WORKERS", 16);
 var poolWorkers = ReadPositiveInt("STRESS_POOL_WORKERS", 32);
 var operationsPerWorker = ReadPositiveInt("STRESS_OPERATIONS_PER_WORKER", 200);
-var database = "codex_ws_async_" + DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+var database = "codex_ws_async_" + Guid.NewGuid().ToString("N");
 var baseConnectionString = $"protocol=WebSocket;host={host};port={port};useSSL=false;" +
                            $"username={user};password={password};enableCompression=true;" +
                            "connTimeout=00:00:10;readTimeout=00:00:30;writeTimeout=00:00:10";
@@ -98,22 +98,26 @@ try
     {
         var begin = Stopwatch.GetTimestamp();
         var rowsRead = 0;
-        await using (var rows = await verifier.QueryAsync("select worker, seq, payload from readings order by ts"))
+        await using (var rows = await verifier.QueryAsync("select ts, worker, seq, payload from readings order by ts"))
         {
             while (await rows.ReadAsync())
             {
-                _ = rows.GetInt32(0);
-                _ = rows.GetInt32(1);
-                if (string.IsNullOrEmpty(rows.GetString(2)))
-                    throw new InvalidDataException("Large result contained an empty payload.");
+                var localIndex = rowsRead < sharedCount ? rowsRead : rowsRead - sharedCount;
+                if (rows.GetDateTimeOffset(0).ToUnixTimeMilliseconds() != firstTimestamp + rowsRead ||
+                    rows.GetInt32(1) != localIndex / operationsPerWorker ||
+                    rows.GetInt32(2) != localIndex % operationsPerWorker ||
+                    rows.GetString(3) != $"value_{rowsRead}")
+                    throw new InvalidDataException($"Large result differs from acknowledged input at row {rowsRead}.");
                 rowsRead++;
             }
         }
 
         if (rowsRead != expectedRows)
             throw new InvalidDataException("Large fetch omitted or duplicated rows.");
-        Console.WriteLine($"large-fetch rows={rowsRead} elapsedMs={ElapsedMilliseconds(begin):F1}");
+        Console.WriteLine($"large-fetch rows={rowsRead} allFieldsVerified=true elapsedMs={ElapsedMilliseconds(begin):F1}");
     }
+
+    await VerifyColumnSnapshotsAsync(dataBuilder, firstTimestamp);
 
     var canceled = 0;
     var completed = 0;
@@ -197,6 +201,57 @@ finally
     }
 }
 
+static async Task VerifyColumnSnapshotsAsync(ConnectionStringBuilder builder, long firstTimestamp)
+{
+    const int batchSize = 1024;
+    const int batches = 4;
+    await using var client = await DbDriver.OpenAsync(builder);
+    await client.ExecAsync("create table batches(ts timestamp, v int, n int, label binary(32))");
+    await using (var stmt = await client.StmtInitAsync())
+    {
+        await stmt.PrepareAsync("insert into batches values(?, ?, ?, ?)");
+        var fields = await stmt.GetColFieldsAsync();
+        var timestamps = new DateTimeOffset[batchSize];
+        var values = new int[batchSize];
+        var optional = new int?[batchSize];
+        var labels = new string[batchSize];
+        for (var batch = 0; batch < batches; batch++)
+        {
+            for (var i = 0; i < batchSize; i++)
+            {
+                var index = batch * batchSize + i;
+                timestamps[i] = DateTimeOffset.FromUnixTimeMilliseconds(firstTimestamp + index);
+                values[i] = index;
+                optional[i] = index % 7 == 0 ? null : -index;
+                labels[i] = $"batch_{index}";
+            }
+            await stmt.BindColumnAsync(fields, timestamps, values, optional, labels);
+            Array.Clear(timestamps);
+            Array.Clear(values);
+            Array.Clear(optional);
+            Array.Clear(labels);
+            await stmt.AddBatchAsync();
+        }
+        await stmt.ExecAsync();
+        if (stmt.Affected() != batches * batchSize)
+            throw new InvalidDataException("Unexpected affected row count for stmt2 batches.");
+    }
+
+    await using var rows = await client.QueryAsync("select ts, v, n, label from batches order by ts");
+    var row = 0;
+    while (await rows.ReadAsync())
+    {
+        if (rows.GetDateTimeOffset(0).ToUnixTimeMilliseconds() != firstTimestamp + row ||
+            rows.GetInt32(1) != row || rows.IsDBNull(2) != (row % 7 == 0) ||
+            (row % 7 != 0 && rows.GetInt32(2) != -row) || rows.GetString(3) != $"batch_{row}")
+            throw new InvalidDataException($"Statement snapshot mismatch at row {row}.");
+        row++;
+    }
+    if (row != batches * batchSize)
+        throw new InvalidDataException("Statement readback omitted or duplicated rows.");
+    Console.WriteLine($"stmt2 rows={row} snapshotsVerified=true");
+}
+
 static async Task VerifyRowAsync(ITDengineClientAsync client, long timestamp, int worker, int sequence,
     int index, WorkerTimings timings)
 {
@@ -256,6 +311,7 @@ static void PrintPoolMetrics(ConnectionStringBuilder builder)
                       $"avgAcquireMs={metrics.AverageAcquireDuration.TotalMilliseconds:F2} " +
                       $"maxAcquireMs={metrics.MaxAcquireDuration.TotalMilliseconds:F2}");
     if (metrics.TotalConnections > builder.MaxPoolSize || metrics.ActiveConnections != 0 ||
+        metrics.ThreadsAwaitingConnection != 0 ||
         metrics.CreationFailureCount != 0 || metrics.KeepaliveFailureCount != 0)
         throw new InvalidDataException("Pool metrics violate the stress-test invariants.");
 }

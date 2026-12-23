@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
@@ -578,13 +579,22 @@ jvm_gc_pause_seconds_max,action=end\ of\ minor\ GC,cause=Allocation\ Failure,hos
                     await client.ExecAsync($"drop database if exists {db}");
                     await client.ExecAsync($"create database {db} precision 'ns'");
                     await client.ExecAsync($"use {db}");
-                    var data = new string[]
+                    var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                    var data = new[]
                     {
-                        "sys_if_bytes_out 1479496100 1.3E3 host=web01 interface=eth0",
-                        "sys_procs_running 1479496100 42 host=web01",
+                        $"sys_if_bytes_out {timestamp} 1.3E3 host=web01 interface=eth0",
+                        $"sys_procs_running {timestamp} 42 host=web01",
                     };
                     await client.SchemalessInsertAsync(data, TDengineSchemalessProtocol.TSDB_SML_TELNET_PROTOCOL,
                         TDengineSchemalessPrecision.TSDB_SML_TIMESTAMP_NOT_CONFIGURED, 0, ReqId.GetReqId());
+                    foreach (var (metric, expected) in new[] { ("sys_if_bytes_out", 1300d), ("sys_procs_running", 42d) })
+                    {
+                        await using var rows = await client.QueryAsync($"select * from {metric}");
+                        Assert.True(await rows.ReadAsync());
+                        Assert.Equal(timestamp, rows.GetDateTimeOffset(0).ToUnixTimeSeconds());
+                        Assert.Equal(expected, rows.GetDouble(1));
+                        Assert.False(await rows.ReadAsync());
+                    }
                 }
                 catch (Exception e)
                 {
@@ -1219,6 +1229,65 @@ jvm_gc_pause_seconds_max,action=end\ of\ minor\ GC,cause=Allocation\ Failure,hos
                         await client.ExecAsync($"drop database if exists {db}");
                     }
                 }
+            }
+        }
+
+        private static async Task StmtReprepareAfterDisconnectAsyncTest(string connectString)
+        {
+            var db = "ws_reprepare_" + Guid.NewGuid().ToString("N");
+            var builder = new ConnectionStringBuilder(connectString) { Pooling = false, AutoReconnect = true };
+            await using var admin = await DbDriver.OpenAsync(builder);
+            await admin.ExecAsync($"create database {db} precision 'ms'");
+            try
+            {
+                builder.Database = db;
+                await using var client = new WSClientAsync(builder);
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                var token = deadline.Token;
+                await client.ConnectAsync(token);
+                await client.ExecAsync("create table readings(ts timestamp, v int)", token);
+                await using var stmt = await client.StmtInitAsync(token);
+                await stmt.PrepareAsync("insert into readings values(?, ?)", token);
+                var fields = await stmt.GetColFieldsAsync(token);
+                var start = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                for (var round = 0; round < 2; round++)
+                {
+                    var timestamps = new[] { start + round * 2, start + round * 2 + 1 };
+                    var values = new int?[] { 101 + round, null };
+                    await stmt.BindColumnAsync(fields, token, timestamps, values);
+                    await stmt.AddBatchAsync(token);
+                    Array.Clear(timestamps);
+                    Array.Clear(values);
+
+                    // Only abort this test's transport, before any write reaches the server.
+                    var old = await client.TryReconnectOrGetConnectionAsync(null!, token);
+                    await old.InvalidateAsync();
+                    Assert.False(client.ConnectionAvailable());
+                    if (round == 1)
+                    {
+                        var recovered = await Task.WhenAll(Enumerable.Range(0, 16).Select(_ =>
+                            client.TryReconnectOrGetConnectionAsync(old, token)));
+                        Assert.All(recovered, connection => Assert.Same(recovered[0], connection));
+                    }
+
+                    await stmt.ExecAsync(token);
+                    Assert.Equal(2, stmt.Affected());
+                    Assert.NotSame(old, await client.TryReconnectOrGetConnectionAsync(null!, token));
+                }
+
+                await using var rows = await admin.QueryAsync($"select ts, v from {db}.readings order by ts", token);
+                for (var i = 0; i < 4; i++)
+                {
+                    Assert.True(await rows.ReadAsync(token));
+                    Assert.Equal(start + i, rows.GetDateTimeOffset(0).ToUnixTimeMilliseconds());
+                    if ((i & 1) == 0) Assert.Equal(101 + i / 2, rows.GetInt32(1));
+                    else Assert.True(rows.IsDBNull(1));
+                }
+                Assert.False(await rows.ReadAsync(token));
+            }
+            finally
+            {
+                await admin.ExecAsync($"drop database if exists {db}");
             }
         }
 

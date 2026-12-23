@@ -229,6 +229,62 @@ namespace Driver.Test.Client.Query
             await connection.CloseAsync().ConfigureAwait(false);
         }
 
+        [Theory]
+        [InlineData(false, false)]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        [InlineData(true, true)]
+        public async Task ReusedRequestIdSurvivesPreviousCleanup(bool text, bool cancelPrevious)
+        {
+            const ulong id = 417;
+            var received = NewCompletionSource<bool>();
+            var reply = NewCompletionSource<bool>();
+            await using var server = new LoopbackWebSocketServer(async (socket, _, token) =>
+            {
+                await CompleteConnectionHandshakeAsync(socket, token);
+                await WebSocketTestProtocol.ReceiveAsync(socket, token);
+                received.SetResult(true);
+                var second = await WebSocketTestProtocol.ReceiveAsync(socket, token);
+                Assert.Equal(id, WebSocketTestProtocol.GetBinaryRequestId(second.Bytes));
+                await reply.Task.WaitAsync(token);
+                await SendUpdateResponseAsync(socket, id, 7, false, token);
+                await CompleteCloseHandshakeAsync(socket, token);
+            });
+
+            var connection = CreateConnection(server.Port);
+            await connection.ConnectAsync();
+            try
+            {
+                using var cancellation = new CancellationTokenSource();
+                Task first = text
+                    ? connection.Stmt2InitAsync(id, cancellation.Token)
+                    : connection.BinaryQueryAsync("select first", id, cancellation.Token);
+                await received.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+                // Pause dispatch between taking the first owner and completing its task.
+                var remove = typeof(BaseConnectionAsync).GetMethod("TryRemoveTask",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                var args = new object?[] { id, null };
+                Assert.True((bool)remove!.Invoke(connection, args)!);
+                var owner = Assert.IsType<TaskCompletionSource<AsyncWsMessage>>(args[1]);
+                var second = connection.BinaryQueryAsync("select second", id);
+                if (cancelPrevious) cancellation.Cancel();
+                var response = text
+                    ? WsJson.Serialize(new WSStmt2InitResp { Action = WSAction.STMT2Init, ReqId = id, StmtId = 1 })
+                    : WsJson.Serialize(new WSQueryResp { Action = WSAction.BinaryQuery, ReqId = id, IsUpdate = true });
+                var bytes = Encoding.UTF8.GetBytes(response);
+                owner.SetResult(new AsyncWsMessage(bytes, bytes.Length, WebSocketMessageType.Text, false));
+                await first.WaitAsync(TimeSpan.FromSeconds(2));
+                reply.SetResult(true);
+                Assert.Equal(7, (await second.WaitAsync(TimeSpan.FromSeconds(2))).AffectedRows);
+                Assert.True(connection.IsAvailable());
+            }
+            finally
+            {
+                await connection.CloseAsync();
+            }
+        }
+
         [Fact]
         public async Task CanceledQueryLateResultIsFreedAndConnectionRemainsUsable()
         {
@@ -1068,6 +1124,51 @@ namespace Driver.Test.Client.Query
             Assert.False(connection.IsAvailable());
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TmqValidatesOffsetsAgainstTheSentRequest(bool position)
+        {
+            var sent = NewCompletionSource<bool>();
+            var reply = NewCompletionSource<bool>();
+            await using var server = new LoopbackWebSocketServer(async (socket, _, token) =>
+            {
+                var version = await WebSocketTestProtocol.ReceiveJsonAsync(socket, token);
+                await WebSocketTestProtocol.SendVersionResponseAsync(socket, version, token);
+                var request = await WebSocketTestProtocol.ReceiveJsonAsync(socket, token);
+                sent.SetResult(true);
+                await reply.Task.WaitAsync(token);
+                var action = position ? WSTMQAction.TMQPosition : WSTMQAction.TMQCommitted;
+                var property = position ? "position" : "committed";
+                await WebSocketTestProtocol.SendResponseAsync(socket, action,
+                    WebSocketTestProtocol.GetRequestId(request),
+                    new JsonObject { [property] = new JsonArray(JsonValue.Create(17L)) }, false, token);
+                await CompleteCloseHandshakeAsync(socket, token);
+            });
+
+            var connection = CreateTmqConnection(server.Port);
+            await connection.ConnectAsync();
+            try
+            {
+                var ids = new List<WSTopicVgroupId> { new WSTopicVgroupId { Topic = "topic_a", VGroupId = 1 } };
+                async Task<List<long>> ReadOffsetsAsync() => position
+                    ? (await connection.PositionAsync(ids)).Position
+                    : (await connection.CommittedAsync(ids)).Committed;
+
+                var pending = ReadOffsetsAsync();
+                await sent.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                ids.Clear();
+                reply.SetResult(true);
+                var offsets = await pending.WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.Equal(17L, Assert.Single(offsets));
+                Assert.True(connection.IsAvailable());
+            }
+            finally
+            {
+                await connection.CloseAsync();
+            }
+        }
+
         [Fact]
         public async Task TmqCommittedRejectsMismatchedOffsetCount()
         {
@@ -1401,6 +1502,41 @@ namespace Driver.Test.Client.Query
         }
 
         [Fact]
+        public async Task MaximumTextResponseWithEmptyFinalFragmentIsAccepted()
+        {
+            await using var server = new LoopbackWebSocketServer(async (socket, _, token) =>
+            {
+                await CompleteConnectionHandshakeAsync(socket, token);
+                var query = await WebSocketTestProtocol.ReceiveAsync(socket, token);
+                var id = WebSocketTestProtocol.GetBinaryRequestId(query.Bytes);
+                var json = Encoding.UTF8.GetBytes("{\"action\":\"binary_query\",\"code\":0,\"req_id\":" +
+                    id + ",\"is_update\":true,\"affected_rows\":7}");
+                await socket.SendAsync(new ArraySegment<byte>(json), WebSocketMessageType.Text, false, token);
+                var padding = new byte[64 * 1024];
+                Array.Fill(padding, (byte)' ');
+                for (var left = BaseConnectionAsync.MaximumTextMessageSize - json.Length; left > 0; left -= padding.Length)
+                {
+                    await socket.SendAsync(new ArraySegment<byte>(padding, 0, Math.Min(padding.Length, left)),
+                        WebSocketMessageType.Text, false, token);
+                }
+                for (var i = 0; i < 3; i++)
+                    await socket.SendAsync(new ArraySegment<byte>(Array.Empty<byte>()), WebSocketMessageType.Text, i == 2, token);
+                await CompleteCloseHandshakeAsync(socket, token);
+            });
+            var connection = CreateConnection(server.Port, TimeSpan.FromSeconds(10));
+            await connection.ConnectAsync();
+            try
+            {
+                Assert.Equal(7, (await connection.BinaryQueryAsync("select boundary", 902)).AffectedRows);
+                Assert.True(connection.IsAvailable());
+            }
+            finally
+            {
+                await connection.CloseAsync();
+            }
+        }
+
+        [Fact]
         public async Task OversizedTextResponseClosesConnectionAndFailsPendingRequest()
         {
             await using var server = new LoopbackWebSocketServer(async (socket, _, token) =>
@@ -1615,6 +1751,77 @@ namespace Driver.Test.Client.Query
             Assert.False(await rows.ReadAsync().ConfigureAwait(false));
             Assert.Equal(1, Volatile.Read(ref fetchCalls));
             await rows.DisposeAsync().ConfigureAwait(false);
+        }
+
+        [Theory]
+        [InlineData(-4)]
+        [InlineData(0)]
+        [InlineData(4)]
+        public async Task FragmentedFetchHonorsTheExactPayloadLength(int extraBytes)
+        {
+            await using var server = new LoopbackWebSocketServer(async (socket, _, token) =>
+            {
+                await CompleteConnectionHandshakeAsync(socket, token);
+                var fetch = await WebSocketTestProtocol.ReceiveAsync(socket, token);
+                var block = CreateSingleFixedBlock(TDengineDataType.TSDB_DATA_TYPE_INT, new byte[] { 42, 0, 0, 0 });
+                var length = block.Length + extraBytes;
+                var response = CreateFetchResponse(1, 0, Array.Empty<byte>(), false);
+                Array.Resize(ref response, 55 + length);
+                BinaryPrimitives.WriteUInt64LittleEndian(response, ulong.MaxValue);
+                BinaryPrimitives.WriteUInt64LittleEndian(response.AsSpan(26),
+                    WebSocketTestProtocol.GetBinaryRequestId(fetch.Bytes));
+                BinaryPrimitives.WriteInt32LittleEndian(response.AsSpan(51), length);
+                Array.Copy(block, 0, response, 55, Math.Min(block.Length, length));
+                await WebSocketTestProtocol.SendBinaryAsync(socket, response, true, token);
+                await CompleteCloseHandshakeAsync(socket, token);
+            });
+
+            var connection = CreateConnection(server.Port);
+            await connection.ConnectAsync();
+            try
+            {
+                await using var rows = new WSRowsAsync(1, CreateSingleIntMetadata(), connection, TimeZoneInfo.Utc);
+                if (extraBytes == 0)
+                {
+                    Assert.True(await rows.ReadAsync());
+                    Assert.Equal(42, rows.GetInt32(0));
+                    Assert.True(connection.IsAvailable());
+                }
+                else
+                {
+                    await Assert.ThrowsAsync<InvalidDataException>(() => rows.ReadAsync());
+                    Assert.False(connection.IsAvailable());
+                }
+            }
+            finally
+            {
+                await connection.CloseAsync();
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OnlyUnsentFetchFailuresCanBeRetried(bool mayHaveBeenSent)
+        {
+            var calls = 0;
+            var failure = new TDengineWebSocketRequestException(1, "fetch timeout", 7, mayHaveBeenSent,
+                new TimeoutException());
+            await using var rows = new WSRowsAsync(1, CreateSingleIntMetadata(),
+                WSRowsAsync.TestFetchRawBlockAccessor.Instance, (_, _) => ++calls == 1
+                    ? Task.FromException<byte[]>(failure)
+                    : Task.FromResult(CreateCompletedFetchResponse(1)), TimeZoneInfo.Utc);
+            Assert.Same(failure, await Assert.ThrowsAsync<TDengineWebSocketRequestException>(() => rows.ReadAsync()));
+            if (mayHaveBeenSent)
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() => rows.ReadAsync());
+                Assert.Equal(1, calls);
+            }
+            else
+            {
+                Assert.False(await rows.ReadAsync());
+                Assert.Equal(2, calls);
+            }
         }
 
         [Fact]
@@ -1898,6 +2105,54 @@ namespace Driver.Test.Client.Query
         }
 
         [Fact]
+        public async Task ConcurrentReconnectWaitersShareAFailureAndCanRetryInANewRound()
+        {
+            var started = NewCompletionSource<bool>();
+            var release = NewCompletionSource<bool>();
+            var attempts = 0;
+            await using var server = new LoopbackWebSocketServer(async (socket, number, token) =>
+            {
+                Interlocked.Increment(ref attempts);
+                if (number == 1)
+                {
+                    await WebSocketTestProtocol.ReceiveJsonAsync(socket, token);
+                    started.SetResult(true);
+                    await release.Task.WaitAsync(token);
+                    await TryCloseOutputAsync(socket);
+                    return;
+                }
+                await CompleteConnectionHandshakeAsync(socket, token);
+                await CompleteCloseHandshakeAsync(socket, token);
+            });
+            var builder = CreateBuilder(server.Port);
+            builder.AutoReconnect = true;
+            builder.ReconnectRetryCount = 1;
+            builder.ReconnectIntervalMs = 1;
+            await using var client = new WSClientAsync(builder);
+            var first = client.TryReconnectOrGetConnectionAsync(null!, CancellationToken.None);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var waiters = new List<Task<ConnectionAsync>> { first };
+            for (var i = 0; i < 16; i++)
+                waiters.Add(client.TryReconnectOrGetConnectionAsync(null!, CancellationToken.None));
+
+            using var cancellation = new CancellationTokenSource();
+            var canceled = client.TryReconnectOrGetConnectionAsync(null!, cancellation.Token);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+            release.SetResult(true);
+            foreach (var waiter in waiters)
+            {
+                var error = await Assert.ThrowsAsync<TDengineError>(() => waiter.WaitAsync(TimeSpan.FromSeconds(4)));
+                Assert.Equal((int)TDengineError.InternalErrorCode.WS_RECONNECT_FAILED, error.Code);
+            }
+
+            Assert.Equal(1, Volatile.Read(ref attempts));
+            var next = await client.TryReconnectOrGetConnectionAsync(null!, CancellationToken.None);
+            Assert.True(next.IsAvailable());
+            Assert.Equal(2, Volatile.Read(ref attempts));
+        }
+
+        [Fact]
         public async Task StatementDisposeDuringReconnectClosesOnlyNewStatement()
         {
             var secondInitReceived = NewCompletionSource<bool>();
@@ -2073,6 +2328,37 @@ namespace Driver.Test.Client.Query
         }
 
         [Fact]
+        public async Task OpenConnectionDoesNotRetainTheOpeningRequestsContext()
+        {
+            await using var server = new LoopbackWebSocketServer(async (socket, _, token) =>
+            {
+                await CompleteConnectionHandshakeAsync(socket, token);
+                await CompleteCloseHandshakeAsync(socket, token);
+            });
+            var connection = CreateConnection(server.Port);
+            try
+            {
+                var reference = await ConnectInRequestScopeAsync(connection);
+                await AssertCollectedAsync(reference, TimeSpan.FromSeconds(2));
+                Assert.True(connection.IsAvailable());
+            }
+            finally
+            {
+                await connection.CloseAsync();
+            }
+        }
+
+        private static async Task<WeakReference> ConnectInRequestScopeAsync(ConnectionAsync connection)
+        {
+            var local = new AsyncLocal<object?> { Value = new object() };
+            var reference = new WeakReference(local.Value);
+            await connection.ConnectAsync().ConfigureAwait(false);
+            Assert.Same(reference.Target, local.Value);
+            local.Value = null;
+            return reference;
+        }
+
+        [Fact]
         public async Task CloseWaitsForReceiveLoopWhenConnectionWasAlreadyClosed()
         {
             var receiveLoopCompletion = NewCompletionSource<bool>();
@@ -2138,7 +2424,7 @@ namespace Driver.Test.Client.Query
                 await Task.Delay(10).ConfigureAwait(false);
             }
 
-            Assert.False(reference.IsAlive, "The pending fetch retained the disposed rows object.");
+            Assert.False(reference.IsAlive, "The object was still strongly referenced after garbage collection.");
         }
 
         private static void SetPrivateField(object target, string fieldName, object value)
